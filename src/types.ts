@@ -135,6 +135,7 @@ export interface ZipDownloadItem {
   sourceUrl: string;
   filename: string;
   mediaType: MediaType;
+  indexInGroup?: number;
 }
 
 export interface ZipDownloadRequest {
@@ -147,6 +148,8 @@ export interface ZipPartDownloadItem {
   partNumber: number;
   totalParts: number;
   fileCount: number;
+  packagedCount?: number;
+  skippedCount?: number;
   filename: string;
   status: 'pending' | 'building' | 'downloaded' | 'error';
   blobUrl?: string;

@@ -26,6 +26,7 @@ const REDGIFS_HOSTS = new Set([
   'www.redgifs.com',
   'v3.redgifs.com',
   'i.redgifs.com',
+  'media.redgifs.com',
 ]);
 
 const IG_RESERVED_PATHS = new Set([
@@ -44,6 +45,7 @@ const IG_RESERVED_PATHS = new Set([
   'privacy',
   'terms',
   's',
+  'share',
 ]);
 
 export const CONTENT_TYPE_LABELS: Record<ContentType, string> = {
@@ -145,11 +147,15 @@ export function classifyUrl(rawInput: string): ParsedUrlEntry {
       contentType = 'ig_highlight';
     } else if (/^\/stories\/[^/]+(\/[^/]+)?/i.test(pathname)) {
       contentType = 'ig_story';
+    } else if (/^\/share\/(reel|reels)\/[^/]+/i.test(pathname)) {
+      contentType = 'ig_reel';
+    } else if (/^\/share\/(?:p\/)?[^/]+/i.test(pathname)) {
+      contentType = 'ig_post';
     } else if (/^\/(reel|reels|tv)\/[^/]+/i.test(pathname)) {
       contentType = 'ig_reel';
     } else if (/^\/p\/[^/]+/i.test(pathname) || /^\/[^/]+\/p\/[^/]+/i.test(pathname)) {
       contentType = 'ig_post';
-    } else if (/^\/[^/]+\/reel\/[^/]+/i.test(pathname)) {
+    } else if (/^\/[^/]+\/(reel|reels|tv)\/[^/]+/i.test(pathname)) {
       contentType = 'ig_reel';
     } else {
       const profileMatch = pathname.match(/^\/([a-zA-Z0-9._]{1,30})(\/(reels|tagged|videos))?$/i);
@@ -166,15 +172,18 @@ export function classifyUrl(rawInput: string): ParsedUrlEntry {
         contentType,
         label: 'Instagram Link',
         valid: false,
-        reason: 'Use a public profile, post (/p/), reel (/reel/), story, or highlight URL',
+        reason: 'Use a public profile, post (/p/), reel (/reel/), share link, story, or highlight URL',
       };
     }
 
     const cleanUrl = new URL(parsed.toString());
     cleanUrl.searchParams.delete('igsh');
     cleanUrl.searchParams.delete('igshid');
+    cleanUrl.searchParams.delete('ig_rid');
     cleanUrl.searchParams.delete('utm_source');
     cleanUrl.searchParams.delete('utm_medium');
+    cleanUrl.searchParams.delete('utm_campaign');
+    cleanUrl.searchParams.delete('utm_content');
 
     return {
       raw: trimmed,
@@ -233,7 +242,11 @@ export function classifyUrl(rawInput: string): ParsedUrlEntry {
     const platform: Platform = 'redgifs';
     let contentType: ContentType = 'unknown';
 
-    if (/^\/(watch|ifr)\/[a-zA-Z0-9_-]+/i.test(pathname)) {
+    if (
+      /^\/(watch|ifr)\/[a-zA-Z0-9_-]+/i.test(pathname) ||
+      ((host === 'media.redgifs.com' || host === 'i.redgifs.com') &&
+        /\/[a-zA-Z0-9_-]+\.(?:mp4|webm|jpg|jpeg|webp)$/i.test(pathname))
+    ) {
       contentType = 'redgifs_clip';
     } else if (/^\/users\/[a-zA-Z0-9._-]+(\/(gifs|collections|likes))?$/i.test(pathname)) {
       contentType = 'redgifs_profile';

@@ -148,10 +148,15 @@ export function computeThumbnailDHash(proxyUrl: string): Promise<bigint | null> 
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      img.onload = null;
+      img.onerror = null;
       resolve(val);
     };
 
-    const timer = window.setTimeout(() => finish(null), 9000);
+    const timer = window.setTimeout(() => {
+      img.src = '';
+      finish(null);
+    }, 4000);
 
     img.onload = () => {
       try {

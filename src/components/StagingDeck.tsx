@@ -310,6 +310,19 @@ export function StagingDeck({
   const allFilteredSelected =
     filteredIds.length > 0 && filteredIds.every((id) => selectedIds.has(id));
 
+  const isPlatformFetching =
+    isExtracting ||
+    (Boolean(autoLoadingJobUrl) &&
+      jobs.some((j) => j.sourceUrl === autoLoadingJobUrl)) ||
+    (Boolean(loadingMoreJobUrl) &&
+      jobs.some((j) => j.sourceUrl === loadingMoreJobUrl));
+  const isVisualScanning =
+    (platform === 'reddit' || platform === 'redgifs') &&
+    Boolean(visualScanProgress);
+  const isScanInProgress = isPlatformFetching || isVisualScanning;
+  const canDownloadBatch =
+    selectedCount > 0 && !isBundlingZip && !isScanInProgress;
+
   // Minimal empty state — no noisy titles or unused toolbars
   if (!isExtracting && items.length === 0 && issueJobs.length === 0) {
     return null;
@@ -329,14 +342,19 @@ export function StagingDeck({
               <button
                 type="button"
                 onClick={onDownloadZip}
-                disabled={selectedCount === 0 || isBundlingZip}
+                disabled={!canDownloadBatch}
+                title={
+                  isScanInProgress
+                    ? 'Waiting for scan to finish before downloading'
+                    : undefined
+                }
                 className={`w-full sm:w-auto h-11 sm:h-10 px-4 inline-flex items-center justify-center gap-2 text-sm font-medium rounded-lg transition-all active:scale-[0.99] whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D4ED8] dark:focus-visible:outline-[#3B82F6] ${
-                  selectedCount > 0 && !isBundlingZip
+                  canDownloadBatch
                     ? 'bg-[#1D4ED8] dark:bg-[#2563EB] text-white hover:bg-[#1E40AF] dark:hover:bg-[#3B82F6]'
                     : 'bg-[#F4F4F5] dark:bg-[#18181B] text-[#A1A1AA] dark:text-[#52525B] cursor-not-allowed'
                 }`}
               >
-                {isBundlingZip ? (
+                {isBundlingZip || isScanInProgress ? (
                   <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
                 ) : (
                   <Archive className="w-4 h-4" aria-hidden="true" />
@@ -344,19 +362,27 @@ export function StagingDeck({
                 <span className="tabular-nums">
                   {isBundlingZip
                     ? zipProgressLabel || 'Packaging ZIP...'
-                    : selectedCount > 0
-                      ? zipPartCount > 1
-                        ? `Download ${zipPartCount} ZIPs (${selectedCount})`
-                        : `Download ZIP (${selectedCount})`
-                      : 'Download ZIP'}
+                    : isScanInProgress
+                      ? isVisualScanning && !isPlatformFetching && visualScanProgress
+                        ? `Scanning (${visualScanProgress.scanned}/${visualScanProgress.total})...`
+                        : 'Scanning...'
+                      : selectedCount > 0
+                        ? zipPartCount > 1
+                          ? `Download ${zipPartCount} ZIPs (${selectedCount})`
+                          : `Download ZIP (${selectedCount})`
+                        : 'Download ZIP'}
                 </span>
               </button>
 
               <button
                 type="button"
                 onClick={onExportUrls}
-                disabled={selectedCount === 0}
-                title="Export selected direct media links for curl / aria2c"
+                disabled={selectedCount === 0 || isScanInProgress}
+                title={
+                  isScanInProgress
+                    ? 'Waiting for scan to finish before exporting'
+                    : 'Export selected direct media links for curl / aria2c'
+                }
                 className="h-10 px-3 sm:px-3.5 inline-flex items-center gap-1.5 text-xs font-medium text-[#52525B] dark:text-[#D4D4D8] bg-[#FAFAFA] dark:bg-[#18181B] border border-[#E4E4E7] dark:border-[#27272A] hover:border-[#1D4ED8] dark:hover:border-[#3B82F6] hover:text-[#1D4ED8] dark:hover:text-[#60A5FA] rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <FileText className="w-3.5 h-3.5" aria-hidden="true" />
@@ -463,6 +489,106 @@ export function StagingDeck({
               </div>
             </div>
           </div>
+
+          {/* Interactive Multi-Part ZIP Queue (surfaced right under Download so blocked browser auto-saves are never missed) */}
+          {zipParts.length > 1 && (
+            <div className="p-3 rounded-lg border border-[#1D4ED8]/30 dark:border-[#3B82F6]/30 bg-[#EFF6FF]/60 dark:bg-[#1E3A8A]/15 flex flex-col gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-[#09090B] dark:text-[#FAFAFA]">
+                  Split into {zipParts.length} ZIP parts — tap any part below if your browser only saved Part 1.
+                </span>
+                <div className="flex items-center gap-3 shrink-0">
+                  {isBundlingZip && onStopZip && (
+                    <button
+                      type="button"
+                      onClick={onStopZip}
+                      className="inline-flex items-center gap-1 font-medium text-[#B91C1C] dark:text-[#F87171] hover:underline whitespace-nowrap"
+                    >
+                      <Square className="w-3 h-3 fill-current" aria-hidden="true" />
+                      <span>Stop</span>
+                    </button>
+                  )}
+                  {!isBundlingZip && onDismissZipParts && (
+                    <button
+                      type="button"
+                      onClick={onDismissZipParts}
+                      aria-label="Dismiss ZIP parts bar"
+                      className="inline-flex items-center gap-1 text-[#71717A] dark:text-[#A1A1AA] hover:text-[#09090B] dark:hover:text-[#FAFAFA] whitespace-nowrap"
+                    >
+                      <X className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Close</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {zipParts.map((part) => {
+                  const sizeText = formatByteSize(part.sizeBytes);
+                  if (part.status === 'downloaded' && part.blobUrl) {
+                    const actualCount = part.packagedCount ?? part.fileCount;
+                    const countLabel =
+                      part.skippedCount && part.skippedCount > 0
+                        ? `${actualCount}/${part.fileCount}`
+                        : `${actualCount}`;
+                    return (
+                      <button
+                        key={part.partNumber}
+                        type="button"
+                        onClick={() => onSaveZipPart?.(part.partNumber)}
+                        title={
+                          part.skippedCount && part.skippedCount > 0
+                            ? `Save ${part.filename} (${actualCount} of ${part.fileCount} files packaged)`
+                            : `Save ${part.filename}`
+                        }
+                        className="h-9 sm:h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-mono tabular-nums rounded-md border border-[#E4E4E7] dark:border-[#27272A] bg-white dark:bg-[#18181B] text-[#09090B] dark:text-[#FAFAFA] hover:border-[#1D4ED8] dark:hover:border-[#3B82F6] hover:text-[#1D4ED8] dark:hover:text-[#60A5FA] transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Download className="w-3 h-3 text-[#15803D] dark:text-[#4ADE80]" aria-hidden="true" />
+                        <span>
+                          Part {part.partNumber} ({countLabel}
+                          {sizeText ? ` · ${sizeText}` : ''})
+                        </span>
+                      </button>
+                    );
+                  }
+                  if (part.status === 'building') {
+                    return (
+                      <span
+                        key={part.partNumber}
+                        className="h-9 sm:h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-mono tabular-nums rounded-md border border-[#1D4ED8]/40 dark:border-[#3B82F6]/40 bg-white dark:bg-[#1E3A8A]/25 text-[#1D4ED8] dark:text-[#60A5FA] whitespace-nowrap shrink-0"
+                      >
+                        <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                        <span>Part {part.partNumber} packaging...</span>
+                      </span>
+                    );
+                  }
+                  if (part.status === 'error') {
+                    return (
+                      <button
+                        key={part.partNumber}
+                        type="button"
+                        onClick={() => onRetryZipPart?.(part.partNumber)}
+                        disabled={isBundlingZip}
+                        title={part.error || 'Packaging failed — click to retry'}
+                        className="h-9 sm:h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-mono tabular-nums rounded-md border border-[#B91C1C]/40 dark:border-[#F87171]/40 bg-[#FEF2F2] dark:bg-[#450A0A]/40 text-[#B91C1C] dark:text-[#F87171] hover:bg-[#FEE2E2] dark:hover:bg-[#450A0A]/70 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                      >
+                        <RotateCw className="w-3 h-3" aria-hidden="true" />
+                        <span>Part {part.partNumber} · Retry</span>
+                      </button>
+                    );
+                  }
+                  return (
+                    <span
+                      key={part.partNumber}
+                      className="h-9 sm:h-8 px-2.5 inline-flex items-center text-xs font-mono tabular-nums text-[#71717A] dark:text-[#A1A1AA] border border-dashed border-[#D4D4D8] dark:border-[#3F3F46] rounded-md whitespace-nowrap shrink-0"
+                    >
+                      Part {part.partNumber} ({part.fileCount}) · Queued
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Secondary Filter / Duplicate Toggle / Search / View Row */}
           <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-2.5">
@@ -622,97 +748,6 @@ export function StagingDeck({
               </div>
             </div>
           </div>
-
-          {/* Interactive Multi-Part ZIP Queue (prevents browser/iframe multi-download blocks from losing parts) */}
-          {zipParts.length > 1 && (
-            <div className="pt-3 border-t border-[#F4F4F5] dark:border-[#27272A] flex flex-col gap-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="text-[#52525B] dark:text-[#A1A1AA]">
-                  ZIP parts ready — click any part below if your browser blocked automatic multi-file downloads.
-                </span>
-                <div className="flex items-center gap-3 shrink-0">
-                  {isBundlingZip && onStopZip && (
-                    <button
-                      type="button"
-                      onClick={onStopZip}
-                      className="inline-flex items-center gap-1 font-medium text-[#B91C1C] dark:text-[#F87171] hover:underline whitespace-nowrap"
-                    >
-                      <Square className="w-3 h-3 fill-current" aria-hidden="true" />
-                      <span>Stop</span>
-                    </button>
-                  )}
-                  {!isBundlingZip && onDismissZipParts && (
-                    <button
-                      type="button"
-                      onClick={onDismissZipParts}
-                      aria-label="Dismiss ZIP parts bar"
-                      className="inline-flex items-center gap-1 text-[#71717A] dark:text-[#A1A1AA] hover:text-[#09090B] dark:hover:text-[#FAFAFA] whitespace-nowrap"
-                    >
-                      <X className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Close</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                {zipParts.map((part) => {
-                  const sizeText = formatByteSize(part.sizeBytes);
-                  if (part.status === 'downloaded' && part.blobUrl) {
-                    return (
-                      <button
-                        key={part.partNumber}
-                        type="button"
-                        onClick={() => onSaveZipPart?.(part.partNumber)}
-                        title={`Save ${part.filename}`}
-                        className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-mono tabular-nums rounded-md border border-[#E4E4E7] dark:border-[#27272A] bg-[#FAFAFA] dark:bg-[#18181B] text-[#09090B] dark:text-[#FAFAFA] hover:border-[#1D4ED8] dark:hover:border-[#3B82F6] hover:text-[#1D4ED8] dark:hover:text-[#60A5FA] transition-colors whitespace-nowrap shrink-0"
-                      >
-                        <Download className="w-3 h-3 text-[#15803D] dark:text-[#4ADE80]" aria-hidden="true" />
-                        <span>
-                          Part {part.partNumber} ({part.fileCount}
-                          {sizeText ? ` · ${sizeText}` : ''})
-                        </span>
-                      </button>
-                    );
-                  }
-                  if (part.status === 'building') {
-                    return (
-                      <span
-                        key={part.partNumber}
-                        className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-mono tabular-nums rounded-md border border-[#1D4ED8]/40 dark:border-[#3B82F6]/40 bg-[#EFF6FF] dark:bg-[#1E3A8A]/25 text-[#1D4ED8] dark:text-[#60A5FA] whitespace-nowrap shrink-0"
-                      >
-                        <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
-                        <span>Part {part.partNumber} packaging...</span>
-                      </span>
-                    );
-                  }
-                  if (part.status === 'error') {
-                    return (
-                      <button
-                        key={part.partNumber}
-                        type="button"
-                        onClick={() => onRetryZipPart?.(part.partNumber)}
-                        disabled={isBundlingZip}
-                        title={part.error || 'Packaging failed — click to retry'}
-                        className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-mono tabular-nums rounded-md border border-[#B91C1C]/40 dark:border-[#F87171]/40 bg-[#FEF2F2] dark:bg-[#450A0A]/40 text-[#B91C1C] dark:text-[#F87171] hover:bg-[#FEE2E2] dark:hover:bg-[#450A0A]/70 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-                      >
-                        <RotateCw className="w-3 h-3" aria-hidden="true" />
-                        <span>Part {part.partNumber} · Retry</span>
-                      </button>
-                    );
-                  }
-                  return (
-                    <span
-                      key={part.partNumber}
-                      className="h-8 px-2.5 inline-flex items-center text-xs font-mono tabular-nums text-[#71717A] dark:text-[#71717A] border border-dashed border-[#E4E4E7] dark:border-[#27272A] rounded-md whitespace-nowrap shrink-0"
-                    >
-                      Part {part.partNumber} ({part.fileCount}) · Queued
-                    </span>
-                  );
-                })}
-              </div>
-            </div>
-          )}
         </div>
       )}
 

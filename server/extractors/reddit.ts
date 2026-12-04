@@ -8,8 +8,199 @@ import {
 
 const REDDIT_USER_AGENT =
   'web:pulldeck-media-studio:v1.0 (stateless bulk media archiver)';
+const MEDIA_PROBE_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const PROBEABLE_MEDIA_HOST_RE =
+  /(^|\.)(i\.redd\.it|v\.redd\.it|preview\.redd\.it|external-preview\.redd\.it|i\.imgur\.com|imgur\.com|redditmedia\.com)$/i;
+
+async function probeMediaHead(
+  url: string,
+): Promise<{ status: number; contentType: string; finalUrl: string } | null> {
+  try {
+    const { response, finalUrl } = await safeFetch(
+      url,
+      'media',
+      {
+        method: 'HEAD',
+        headers: {
+          'User-Agent': MEDIA_PROBE_UA,
+          Accept: 'image/*,video/*,*/*;q=0.8',
+        },
+      },
+      2800,
+    );
+    await response.body?.cancel().catch(() => {});
+    return {
+      status: response.status,
+      contentType: (response.headers.get('content-type') || '').toLowerCase(),
+      finalUrl,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function getAlternateRedditProbeUrls(
+  rawUrl: string,
+  explicitFallbackUrl?: string,
+): string[] {
+  const candidates: string[] = [];
+  const pushUnique = (u?: string | null) => {
+    if (u && u !== rawUrl && !candidates.includes(u)) {
+      candidates.push(u);
+    }
+  };
+
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'i.redd.it') {
+      if (/\.jpg$/i.test(parsed.pathname)) {
+        const alt = new URL(parsed.toString());
+        alt.pathname = alt.pathname.replace(/\.jpg$/i, '.jpeg');
+        pushUnique(alt.toString());
+      } else if (/\.jpeg$/i.test(parsed.pathname)) {
+        const alt = new URL(parsed.toString());
+        alt.pathname = alt.pathname.replace(/\.jpeg$/i, '.jpg');
+        pushUnique(alt.toString());
+      }
+      pushUnique(explicitFallbackUrl);
+    } else if (host === 'preview.redd.it') {
+      const m = parsed.pathname.match(/^\/([a-zA-Z0-9_-]+\.(?:jpg|jpeg|png|webp|gif))$/i);
+      if (m) pushUnique(`https://i.redd.it/${m[1]}`);
+      pushUnique(explicitFallbackUrl);
+    } else if (host === 'v.redd.it') {
+      const match = parsed.pathname.match(/^(.*\/)(CMAF|DASH)_(\d+)\.mp4$/i);
+      if (match) {
+        const [, prefix, variant, resStr] = match;
+        const currentRes = Number(resStr);
+        const ladder = [1080, 720, 480, 360];
+        const altVariant = variant.toUpperCase() === 'CMAF' ? 'DASH' : 'CMAF';
+
+        const sameResAlt = new URL(parsed.toString());
+        sameResAlt.pathname = `${prefix}${altVariant}_${currentRes}.mp4`;
+        pushUnique(sameResAlt.toString());
+
+        for (const nextRes of ladder) {
+          if (nextRes >= currentRes) continue;
+          const sameVar = new URL(parsed.toString());
+          sameVar.pathname = `${prefix}${variant.toUpperCase()}_${nextRes}.mp4`;
+          pushUnique(sameVar.toString());
+
+          const altVar = new URL(parsed.toString());
+          altVar.pathname = `${prefix}${altVariant}_${nextRes}.mp4`;
+          pushUnique(altVar.toString());
+        }
+      }
+      pushUnique(explicitFallbackUrl);
+    } else {
+      pushUnique(explicitFallbackUrl);
+    }
+  } catch {
+    pushUnique(explicitFallbackUrl);
+  }
+  return candidates;
+}
+
+/**
+ * Verifies Reddit/Imgur media URLs with fast parallel HEAD probes so deleted
+ * Arctic Shift posts (HTTP 404/410, expired 403 previews, or Imgur removed.png)
+ * never inflate the staging deck or ZIP download button count.
+ */
+async function filterReachableRedditItems(
+  items: MediaItem[],
+  fallbackUrlByItemId: Map<string, string>,
+): Promise<MediaItem[]> {
+  if (items.length === 0) return items;
+
+  const CONCURRENCY = 16;
+  const keepFlags = new Array<boolean>(items.length).fill(true);
+  let cursor = 0;
+
+  async function worker() {
+    while (cursor < items.length) {
+      const idx = cursor;
+      cursor += 1;
+      const item = items[idx];
+      let parsed: URL;
+      try {
+        parsed = new URL(item.mediaUrl);
+      } catch {
+        continue;
+      }
+      if (!PROBEABLE_MEDIA_HOST_RE.test(parsed.hostname)) {
+        continue;
+      }
+
+      const probe = await probeMediaHead(item.mediaUrl);
+      // Fail-open on network timeouts or transient errors
+      if (!probe) continue;
+
+      if (probe.status >= 200 && probe.status < 300) {
+        if (
+          probe.finalUrl.toLowerCase().includes('/removed.') ||
+          probe.contentType.startsWith('text/html')
+        ) {
+          keepFlags[idx] = false;
+        }
+        continue;
+      }
+
+      const host = parsed.hostname.toLowerCase();
+      const isDefinitivelyDead =
+        probe.status === 404 ||
+        probe.status === 410 ||
+        (probe.status === 403 &&
+          (host === 'preview.redd.it' ||
+            host === 'external-preview.redd.it' ||
+            host === 'v.redd.it' ||
+            host === 'i.redd.it'));
+
+      if (!isDefinitivelyDead) {
+        continue;
+      }
+
+      const altUrls = getAlternateRedditProbeUrls(
+        item.mediaUrl,
+        fallbackUrlByItemId.get(item.id),
+      ).slice(0, 5);
+
+      let recovered = false;
+      for (const altUrl of altUrls) {
+        const altProbe = await probeMediaHead(altUrl);
+        if (
+          altProbe &&
+          altProbe.status >= 200 &&
+          altProbe.status < 300 &&
+          !altProbe.finalUrl.toLowerCase().includes('/removed.') &&
+          !altProbe.contentType.startsWith('text/html')
+        ) {
+          if (item.thumbnailUrl === item.mediaUrl) {
+            item.thumbnailUrl = altUrl;
+          }
+          item.mediaUrl = altUrl;
+          recovered = true;
+          break;
+        }
+      }
+
+      if (!recovered) {
+        keepFlags[idx] = false;
+      }
+    }
+  }
+
+  const workers = Array.from(
+    { length: Math.min(CONCURRENCY, items.length) },
+    () => worker(),
+  );
+  await Promise.all(workers);
+
+  return items.filter((_, i) => keepFlags[i]);
+}
 
 interface RedditPostData {
   id?: string;
@@ -159,10 +350,29 @@ function computeCanonicalMediaKey(rawUrl: string, explicitRedgifsId?: string): s
   }
 }
 
+function pickValidRedditAuthor(
+  primary?: string,
+  fallback?: string,
+): string {
+  for (const raw of [primary, fallback]) {
+    const trimmed = (raw || '').trim();
+    if (
+      trimmed &&
+      !/^\[?(?:deleted|removed)\]?$/i.test(trimmed) &&
+      trimmed.toLowerCase() !== 'unknown'
+    ) {
+      return `u/${trimmed.replace(/^u\//i, '')}`;
+    }
+  }
+  return 'u/unknown';
+}
+
 async function extractMediaFromPost(
   post: RedditPostData,
   jobId: string,
   strictMediaOnly = false,
+  fallbackUrlByItemId?: Map<string, string>,
+  redgifsCache?: Map<string, Promise<MediaItem | null>>,
 ): Promise<MediaItem[]> {
   const crosspostParent =
     post.crosspost_parent_list && post.crosspost_parent_list.length > 0
@@ -181,9 +391,7 @@ async function extractMediaFromPost(
   const crosspostBaseRootId = crosspostParent?.id || undefined;
 
   const title = (effectivePost.title || 'Reddit Media Post').trim();
-  const author = (post.author || effectivePost.author)
-    ? `u/${post.author || effectivePost.author}`
-    : 'u/unknown';
+  const author = pickValidRedditAuthor(post.author, effectivePost.author);
   const subreddit = effectivePost.subreddit
     ? `r/${effectivePost.subreddit}`
     : 'r/reddit';
@@ -204,15 +412,26 @@ async function extractMediaFromPost(
   );
   const redgifsId = extractRedgifsIdFromUrl(destCandidate);
   if (redgifsId) {
-    const resolvedRedgif = await extractRedgifsClipById(redgifsId, jobId, {
-      title,
-      sourceUrl,
-      sourceContainer: subreddit,
-    });
+    let resolvedRedgif: MediaItem | null = null;
+    if (redgifsCache) {
+      let pending = redgifsCache.get(redgifsId);
+      if (!pending) {
+        pending = extractRedgifsClipById(redgifsId, jobId);
+        redgifsCache.set(redgifsId, pending);
+      }
+      resolvedRedgif = await pending;
+    } else {
+      resolvedRedgif = await extractRedgifsClipById(redgifsId, jobId);
+    }
     if (resolvedRedgif) {
       return [
         {
           ...resolvedRedgif,
+          id: crypto.randomUUID(),
+          jobId,
+          title,
+          sourceUrl,
+          sourceContainer: subreddit,
           author,
           createdAt: createdAt ?? resolvedRedgif.createdAt,
           postId: submissionPostId,
@@ -232,6 +451,7 @@ async function extractMediaFromPost(
     const galleryOrder = effectivePost.gallery_data.items;
     const resolvedSlides: Array<{
       mediaUrl: string;
+      fallbackUrl?: string;
       thumbnailUrl: string;
       mediaType: 'image' | 'video';
       ext: string;
@@ -246,13 +466,15 @@ async function extractMediaFromPost(
       const mp4 = decodeHtmlUrl(meta.s.mp4);
       const gif = decodeHtmlUrl(meta.s.gif);
       const signedImg = decodeHtmlUrl(meta.s.u);
-      const mimeExt =
-        meta.m?.split('/')[1]?.replace('jpeg', 'jpg').toLowerCase() || 'jpg';
+      const signedExt = signedImg ? inferExtensionFromUrl(signedImg, '') : '';
+      const rawMimeExt = meta.m?.split('/')[1]?.toLowerCase() || '';
+      const exactExt = signedExt || rawMimeExt || 'jpg';
       const directGalleryImg =
         /^[a-zA-Z0-9_-]+$/.test(slide.media_id) &&
-        /^(jpg|jpeg|png|gif|webp)$/.test(mimeExt)
-          ? `https://i.redd.it/${slide.media_id}.${mimeExt}`
+        /^(jpg|jpeg|png|gif|webp)$/.test(exactExt)
+          ? `https://i.redd.it/${slide.media_id}.${exactExt}`
           : signedImg;
+      const mimeExt = exactExt;
 
       if (mp4) {
         resolvedSlides.push({
@@ -266,6 +488,7 @@ async function extractMediaFromPost(
       } else if (gif) {
         resolvedSlides.push({
           mediaUrl: gif,
+          fallbackUrl: signedImg || undefined,
           thumbnailUrl: gif,
           mediaType: 'image',
           ext: 'gif',
@@ -274,8 +497,13 @@ async function extractMediaFromPost(
         });
       } else if (directGalleryImg || signedImg) {
         const chosen = directGalleryImg || signedImg;
+        const altFallback =
+          directGalleryImg && signedImg && directGalleryImg !== signedImg
+            ? signedImg
+            : undefined;
         resolvedSlides.push({
           mediaUrl: chosen,
+          fallbackUrl: altFallback,
           thumbnailUrl: chosen,
           mediaType: 'image',
           ext: inferExtensionFromUrl(chosen, mimeExt),
@@ -286,8 +514,12 @@ async function extractMediaFromPost(
     }
 
     resolvedSlides.forEach((slide, idx) => {
+      const itemId = crypto.randomUUID();
+      if (slide.fallbackUrl && fallbackUrlByItemId) {
+        fallbackUrlByItemId.set(itemId, slide.fallbackUrl);
+      }
       items.push({
-        id: crypto.randomUUID(),
+        id: itemId,
         jobId,
         platform: 'reddit',
         contentType: 'reddit_post',
@@ -511,8 +743,9 @@ async function fetchArcticShiftPage(
       10000,
     );
 
-    if (response.status === 429 && attempt === 0) {
-      await sleep(1200);
+    if ((response.status === 429 || response.status >= 500) && attempt === 0) {
+      await response.body?.cancel().catch(() => {});
+      await sleep(1000);
       continue;
     }
 
@@ -652,16 +885,58 @@ export async function extractRedditUrl(
 
     const items: MediaItem[] = [];
     const seenPostIds = new Set<string>();
+    const fallbackUrlByItemId = new Map<string, string>();
+    const redgifsCache = new Map<string, Promise<MediaItem | null>>();
     let mediaPostCount = 0;
     let resolverUsed = 'Reddit Public JSON';
     let nextCursor: string | undefined;
     let hasMore = false;
     let directSucceeded = false;
 
+    const prewarmRedgifsBatch = async (batch: RedditPostData[]) => {
+      const pendingIds: string[] = [];
+      for (const post of batch) {
+        const effective =
+          post.crosspost_parent_list && post.crosspost_parent_list.length > 0
+            ? post.crosspost_parent_list[0]
+            : post;
+        const dest = decodeHtmlUrl(
+          effective.url_overridden_by_dest || effective.url,
+        );
+        const gifId = extractRedgifsIdFromUrl(dest);
+        if (gifId && !redgifsCache.has(gifId) && !pendingIds.includes(gifId)) {
+          pendingIds.push(gifId);
+        }
+      }
+      if (pendingIds.length === 0) return;
+
+      const CONCURRENCY = 6;
+      let cursorIdx = 0;
+      async function prewarmWorker() {
+        while (cursorIdx < pendingIds.length) {
+          const gifId = pendingIds[cursorIdx];
+          cursorIdx += 1;
+          if (!redgifsCache.has(gifId)) {
+            const p = extractRedgifsClipById(gifId, jobId);
+            redgifsCache.set(gifId, p);
+            await p;
+          }
+        }
+      }
+      await Promise.all(
+        Array.from(
+          { length: Math.min(CONCURRENCY, pendingIds.length) },
+          () => prewarmWorker(),
+        ),
+      );
+    };
+
     const processPostsBatch = async (
       batch: RedditPostData[],
       enforceLimit: boolean,
     ): Promise<{ hitLimit: boolean; lastProcessedPost?: RedditPostData; hadRemaining: boolean }> => {
+      await prewarmRedgifsBatch(batch);
+
       let lastProcessedPost: RedditPostData | undefined;
       for (let i = 0; i < batch.length; i += 1) {
         const post = batch[i];
@@ -669,7 +944,13 @@ export async function extractRedditUrl(
         if (post.id && seenPostIds.has(post.id)) continue;
         if (post.id) seenPostIds.add(post.id);
 
-        const extracted = await extractMediaFromPost(post, jobId, isFeed);
+        const extracted = await extractMediaFromPost(
+          post,
+          jobId,
+          isFeed,
+          fallbackUrlByItemId,
+          redgifsCache,
+        );
         if (extracted.length > 0) {
           items.push(...extracted);
           mediaPostCount += 1;
@@ -841,16 +1122,23 @@ export async function extractRedditUrl(
               ? lastProcessedPost.created_utc
               : pageOldestUtc;
 
-          if (
-            !cursorAnchorUtc ||
-            (beforeUtc !== undefined && cursorAnchorUtc >= beforeUtc)
-          ) {
+          const anchorSec =
+            typeof cursorAnchorUtc === 'number' && Number.isFinite(cursorAnchorUtc)
+              ? Math.floor(cursorAnchorUtc)
+              : undefined;
+
+          if (!anchorSec) {
             hasMore = false;
             nextCursor = undefined;
             break;
           }
 
-          beforeUtc = cursorAnchorUtc - 1;
+          // Advance cursor without skipping same-second posts; only decrement by 1s if an entire batch shared the same timestamp
+          if (beforeUtc !== undefined && anchorSec >= beforeUtc) {
+            beforeUtc = beforeUtc - 1;
+          } else {
+            beforeUtc = anchorSec;
+          }
 
           if (hitLimit) {
             if (hadRemaining || lastReturnedCount >= 10) {
@@ -873,6 +1161,13 @@ export async function extractRedditUrl(
         }
       }
     }
+
+    const reachableItems = await filterReachableRedditItems(
+      items,
+      fallbackUrlByItemId,
+    );
+    items.length = 0;
+    items.push(...reachableItems);
 
     if (items.length === 0) {
       return {

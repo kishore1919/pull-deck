@@ -6,7 +6,8 @@ import type {
   InstagramFetchScope,
   MediaItem,
 } from '../../src/types.ts';
-import { sanitizeFilename } from '../security.ts';
+import { classifyUrl } from '../../src/utils/urlParser.ts';
+import { safeFetch, sanitizeFilename } from '../security.ts';
 import { runInstaloaderWorker } from './instaloaderBridge.ts';
 
 interface ParsedInstagramPath {
@@ -30,6 +31,11 @@ function parseInstagramPath(rawUrl: string): ParsedInstagramPath {
     return { username: storyMatch[1], storyId: storyMatch[2] };
   }
 
+  // Skip unresolved /share/... redirect URLs so share tokens aren't treated as shortcodes
+  if (/^\/share\//i.test(path)) {
+    return {};
+  }
+
   const postMatch = path.match(/(?:^\/[^/]+)?\/(?:p|reel|reels|tv)\/([^/?#]+)/i);
   if (postMatch) {
     return { shortcode: postMatch[1] };
@@ -41,6 +47,82 @@ function parseInstagramPath(rawUrl: string): ParsedInstagramPath {
   }
 
   return {};
+}
+
+async function resolveInstagramShareUrl(
+  rawUrl: string,
+  fallbackType: ContentType,
+): Promise<{ url: string; contentType: ContentType }> {
+  try {
+    const parsed = new URL(rawUrl);
+    if (!/^\/share\//i.test(parsed.pathname)) {
+      return { url: rawUrl, contentType: fallbackType };
+    }
+
+    const { response, finalUrl } = await safeFetch(
+      rawUrl,
+      'extract',
+      {
+        method: 'GET',
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
+        },
+      },
+      10000,
+      5,
+    );
+    await response.body?.cancel().catch(() => {});
+
+    let candidateUrl = finalUrl;
+    const finalParsed = new URL(finalUrl);
+    if (/^\/accounts\/login/i.test(finalParsed.pathname)) {
+      const nextParam = finalParsed.searchParams.get('next');
+      if (nextParam && nextParam.startsWith('/')) {
+        candidateUrl = new URL(nextParam, 'https://www.instagram.com').toString();
+      }
+    }
+
+    const reclassified = classifyUrl(candidateUrl);
+    if (
+      reclassified.valid &&
+      reclassified.platform === 'instagram' &&
+      !/^\/share\//i.test(new URL(reclassified.normalized).pathname)
+    ) {
+      return {
+        url: reclassified.normalized,
+        contentType: reclassified.contentType,
+      };
+    }
+
+    // Fallback: if someone passed /share/p/<actual_shortcode> or /share/reel/<actual_shortcode>
+    const directShareMatch = parsed.pathname.match(/^\/share\/(p|reel|reels)\/([a-zA-Z0-9_-]{4,40})/i);
+    if (directShareMatch) {
+      const kind = directShareMatch[1].toLowerCase() === 'p' ? 'p' : 'reel';
+      return {
+        url: `https://www.instagram.com/${kind}/${directShareMatch[2]}/`,
+        contentType: kind === 'reel' ? 'ig_reel' : 'ig_post',
+      };
+    }
+  } catch {
+    // Fallback below if /share/p/<shortcode> was provided directly
+    try {
+      const parsed = new URL(rawUrl);
+      const directShareMatch = parsed.pathname.match(/^\/share\/(p|reel|reels)\/([a-zA-Z0-9_-]{4,40})/i);
+      if (directShareMatch) {
+        const kind = directShareMatch[1].toLowerCase() === 'p' ? 'p' : 'reel';
+        return {
+          url: `https://www.instagram.com/${kind}/${directShareMatch[2]}/`,
+          contentType: kind === 'reel' ? 'ig_reel' : 'ig_post',
+        };
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return { url: rawUrl, contentType: fallbackType };
 }
 
 function makeIgItem(params: {
@@ -130,7 +212,10 @@ export async function extractInstagramUrl(
   scope: InstagramFetchScope = 'all',
 ): Promise<{ job: ExtractionJob; items: MediaItem[] }> {
   const safeLimit = Math.min(Math.max(Number(limit) || 30, 1), 100);
-  const parsed = parseInstagramPath(sourceUrl);
+  const resolvedShare = await resolveInstagramShareUrl(sourceUrl, contentType);
+  const effectiveSourceUrl = resolvedShare.url;
+  const effectiveContentType = resolvedShare.contentType;
+  const parsed = parseInstagramPath(effectiveSourceUrl);
   const labelMap: Record<ContentType, string> = {
     ig_profile: 'Instagram Profile',
     ig_post: 'Instagram Post',
@@ -145,11 +230,11 @@ export async function extractInstagramUrl(
     redgifs_profile: 'RedGIFs Public Profile',
     unknown: 'Instagram Link',
   };
-  const contentLabel = labelMap[contentType];
+  const contentLabel = labelMap[effectiveContentType];
 
   if (
-    ((contentType === 'ig_story' || contentType === 'ig_highlight') ||
-      (contentType === 'ig_profile' && scope === 'story')) &&
+    ((effectiveContentType === 'ig_story' || effectiveContentType === 'ig_highlight') ||
+      (effectiveContentType === 'ig_profile' && scope === 'story')) &&
     !sessionId
   ) {
     return {
@@ -157,7 +242,7 @@ export async function extractInstagramUrl(
         id: jobId,
         sourceUrl,
         platform: 'instagram',
-        contentType,
+        contentType: effectiveContentType,
         contentLabel: scope === 'story' ? 'Instagram Stories' : contentLabel,
         status: 'auth_required',
         message:
@@ -184,8 +269,8 @@ export async function extractInstagramUrl(
   }
 
   const workerResult = await runInstaloaderWorker({
-    contentType,
-    sourceUrl,
+    contentType: effectiveContentType,
+    sourceUrl: effectiveSourceUrl,
     username: parsed.username,
     shortcode: parsed.shortcode,
     storyId: parsed.storyId,
@@ -201,7 +286,7 @@ export async function extractInstagramUrl(
     const items: MediaItem[] = workerResult.items.map((entry) =>
       makeIgItem({
         jobId,
-        contentType,
+        contentType: effectiveContentType,
         mediaType: entry.mediaType,
         title: entry.title,
         username: entry.username,
@@ -242,7 +327,7 @@ export async function extractInstagramUrl(
         id: jobId,
         sourceUrl,
         platform: 'instagram',
-        contentType,
+        contentType: effectiveContentType,
         contentLabel: resolvedLabel,
         status: 'ready',
         message:
@@ -264,12 +349,48 @@ export async function extractInstagramUrl(
     };
   }
 
+  const fallbackNextCursor =
+    !workerResult.sessionInvalid && workerResult.hasMore && workerResult.nextCursor
+      ? workerResult.nextCursor
+      : !workerResult.sessionInvalid &&
+          workerResult.hasMore &&
+          typeof workerResult.nextOffset === 'number'
+        ? `ig_loader:${workerResult.nextOffset}`
+        : undefined;
+
+  if (fallbackNextCursor && !workerResult.rateLimited) {
+    return {
+      job: {
+        id: jobId,
+        sourceUrl,
+        platform: 'instagram',
+        contentType: effectiveContentType,
+        contentLabel,
+        status: 'ready',
+        message:
+          workerResult.notice ||
+          `No matching ${scope} items on page ${pageNumber} — continuing to next page.`,
+        itemCount: 0,
+        totalAvailable:
+          typeof workerResult.totalAvailable === 'number'
+            ? workerResult.totalAvailable
+            : undefined,
+        resolverUsed: sessionId ? 'Python Instaloader (Session)' : 'Python Instaloader',
+        instagramScope: scope,
+        hasMore: true,
+        nextCursor: fallbackNextCursor,
+        pageNumber,
+      },
+      items: [],
+    };
+  }
+
   return {
     job: {
       id: jobId,
       sourceUrl,
       platform: 'instagram',
-      contentType,
+      contentType: effectiveContentType,
       contentLabel,
       status: workerResult.sessionInvalid ? 'auth_required' : 'error',
       message:
@@ -277,7 +398,8 @@ export async function extractInstagramUrl(
         `Could not fetch media from ${parsed.username ? `@${parsed.username}` : 'this Instagram link'} via Instaloader.`,
       itemCount: 0,
       instagramScope: scope,
-      hasMore: false,
+      hasMore: Boolean(fallbackNextCursor),
+      nextCursor: fallbackNextCursor,
       pageNumber,
     },
     items: [],

@@ -127,10 +127,6 @@ export function IntakeRail({
   const activeScopeMeta = INSTAGRAM_FETCH_SCOPES.find(
     (s) => s.key === instagramScope,
   );
-  const singleFetchLabel =
-    platform === 'instagram' && instagramScope !== 'all' && activeScopeMeta
-      ? `Fetch ${activeScopeMeta.label}`
-      : 'Fetch';
 
   const config = PLATFORM_CONFIG[platform];
   const trimmedInput = rawInput.trim();
@@ -186,6 +182,19 @@ export function IntakeRail({
   }, [mode, platform, rawInput, trimmedInput, maxBatchUrls]);
 
   const invalidCount = parsedState.entries.filter((e) => !e.valid).length;
+  const singleContentType = parsedState.singleEntry?.valid
+    ? parsedState.singleEntry.contentType
+    : null;
+  const isSingleIgDirectMedia =
+    singleContentType === 'ig_post' || singleContentType === 'ig_reel';
+  const singleFetchLabel =
+    platform === 'instagram' && isSingleIgDirectMedia
+      ? singleContentType === 'ig_reel'
+        ? 'Fetch Reel'
+        : 'Fetch Post'
+      : platform === 'instagram' && instagramScope !== 'all' && activeScopeMeta
+        ? `Fetch ${activeScopeMeta.label}`
+        : 'Fetch';
 
   function tryAutoFetchPastedText(text: string): boolean {
     if (!autoFetchOnPaste || isExtracting) return false;
@@ -273,7 +282,7 @@ export function IntakeRail({
                 );
               })}
             </div>
-            {instagramScope === 'story' && !igSessionUsername && (
+            {instagramScope === 'story' && !igSessionUsername && !isSingleIgDirectMedia && (
               <button
                 type="button"
                 onClick={() => setSessionDrawerOpen(true)}

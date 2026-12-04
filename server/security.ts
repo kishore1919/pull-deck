@@ -19,6 +19,7 @@ const MEDIA_HOST_SUFFIXES = [
   'redditmedia.com',
   'redditstatic.com',
   'i.imgur.com',
+  'imgur.com',
   'redgifs.com',
 ];
 
@@ -144,12 +145,25 @@ export async function safeFetch(
   init: RequestInit = {},
   timeoutMs = 12000,
   maxRedirects = 4,
+  externalSignal?: AbortSignal,
 ): Promise<{ response: Response; finalUrl: string }> {
   let currentUrl = rawUrl;
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    if (externalSignal?.aborted) {
+      throw new Error('Request aborted.');
+    }
+
     const validated = await validateExternalUrl(currentUrl, mode);
     const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
@@ -175,6 +189,9 @@ export async function safeFetch(
       return { response, finalUrl: validated.toString() };
     } finally {
       clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
 

@@ -71,7 +71,7 @@ const WORKER_SCRIPT = path.resolve(
   'instaloader_worker.py',
 );
 const REQUIREMENTS_FILE = path.resolve(process.cwd(), 'requirements.txt');
-const WORKER_TIMEOUT_MS = 35_000;
+const WORKER_TIMEOUT_MS = 45_000;
 const BOOTSTRAP_STEP_TIMEOUT_MS = 120_000;
 const MAX_STDOUT_BYTES = 4 * 1024 * 1024;
 const GET_PIP_URL = 'https://bootstrap.pypa.io/get-pip.py';
@@ -631,7 +631,7 @@ export async function runInstaloaderWorker(
 
   return {
     ...rawResult,
-    ok: safeItems.length > 0,
+    ok: safeItems.length > 0 || Boolean(rawResult.hasMore && rawResult.nextCursor),
     items: safeItems,
   };
 }

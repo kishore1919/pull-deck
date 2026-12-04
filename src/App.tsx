@@ -23,6 +23,7 @@ import {
   computeThumbnailDHash,
   deduplicateRedditItems,
 } from './utils/redditDedup';
+import { inspectZipBlob } from './utils/zipInspector';
 
 interface ToastState {
   tone: 'success' | 'error';
@@ -59,6 +60,9 @@ function itemSubmissionKey(item: MediaItem, jobPlatform: Platform | null): strin
   if (effectivePlatform === 'redgifs') {
     const clipKey = item.postId || item.sourceUrl;
     return `redgifs::${clipKey}::${item.mediaUrl}`;
+  }
+  if (effectivePlatform === 'instagram') {
+    return `instagram::${item.sourceUrl}::${item.indexInGroup}::${item.igCategory || item.mediaType}::${item.filename}`;
   }
   return item.mediaUrl;
 }
@@ -170,9 +174,12 @@ export default function App() {
   const [visualHashes, setVisualHashes] = useState<Map<string, bigint | null>>(
     () => new Map(),
   );
+  const [hashScanTick, setHashScanTick] = useState(0);
   const hashedIdsRef = useRef<Set<string>>(new Set());
   const inFlightHashIdsRef = useRef<Set<string>>(new Set());
   const autoDeselectedDupIdsRef = useRef<Set<string>>(new Set());
+  const activeDedupIdsRef = useRef<Set<string>>(new Set());
+  const unmountedRef = useRef(false);
 
   const [typeFilter, setTypeFilter] = useState<MediaTypeFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -205,15 +212,17 @@ export default function App() {
   const shareTargetConsumedRef = useRef(false);
   const isOnline = useOnlineStatus();
 
-  const maxZipImages = capabilities?.maxZipItems ?? 60;
-  const maxZipVideos = capabilities?.maxZipVideoItems ?? 25;
+  const maxZipImages = capabilities?.maxZipItems ?? 150;
+  const maxZipVideos = capabilities?.maxZipVideoItems ?? 12;
 
   useEffect(() => {
     zipPartsRef.current = zipParts;
   }, [zipParts]);
 
   useEffect(() => {
+    unmountedRef.current = false;
     return () => {
+      unmountedRef.current = true;
       for (const part of zipPartsRef.current) {
         if (part.blobUrl) URL.revokeObjectURL(part.blobUrl);
       }
@@ -292,6 +301,8 @@ export default function App() {
 
   // Progressive background visual thumbnail hashing (Layer 3 dHash) for Reddit & RedGIFs
   useEffect(() => {
+    activeDedupIdsRef.current = new Set(dedupEligibleItems.map((item) => item.id));
+
     const hashable = dedupEligibleItems.filter(
       (item) =>
         canHashItemThumbnail(item) &&
@@ -302,13 +313,16 @@ export default function App() {
 
     let cancelled = false;
     let cursor = 0;
-    const CONCURRENCY = 4;
+    const CONCURRENCY = 6;
     const pendingBatch = new Map<string, bigint | null>();
 
     const flushBatch = () => {
-      if (pendingBatch.size === 0 || cancelled) return;
-      const entries = Array.from(pendingBatch.entries());
+      if (pendingBatch.size === 0 || unmountedRef.current) return;
+      const entries = Array.from(pendingBatch.entries()).filter(([id]) =>
+        activeDedupIdsRef.current.has(id),
+      );
       pendingBatch.clear();
+      if (entries.length === 0) return;
       setVisualHashes((prev) => {
         const next = new Map(prev);
         for (const [id, hash] of entries) {
@@ -326,14 +340,27 @@ export default function App() {
           continue;
         }
         inFlightHashIdsRef.current.add(item.id);
-        const hash = await computeThumbnailDHash(buildProxyUrl(item.thumbnailUrl));
-        inFlightHashIdsRef.current.delete(item.id);
-        if (cancelled) return;
+        let hash: bigint | null = null;
+        try {
+          hash = await computeThumbnailDHash(buildProxyUrl(item.thumbnailUrl));
+        } catch {
+          hash = null;
+        } finally {
+          inFlightHashIdsRef.current.delete(item.id);
+        }
+        if (unmountedRef.current) {
+          return;
+        }
+        if (!activeDedupIdsRef.current.has(item.id)) {
+          continue;
+        }
         hashedIdsRef.current.add(item.id);
         pendingBatch.set(item.id, hash);
         if (pendingBatch.size >= 8) {
           flushBatch();
-          await new Promise((r) => setTimeout(r, 30));
+          if (!cancelled) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
         }
       }
     }
@@ -342,14 +369,34 @@ export default function App() {
       { length: Math.min(CONCURRENCY, hashable.length) },
       () => worker(),
     );
-    void Promise.all(workers).then(() => {
+    let rekickTimer: number | undefined;
+    void Promise.all(workers).finally(() => {
       flushBatch();
+      if (unmountedRef.current) return;
+      // Self-heal if an earlier cancellation or in-flight overlap left unhashed items behind
+      const stillPending = dedupEligibleItems.some(
+        (item) =>
+          activeDedupIdsRef.current.has(item.id) &&
+          canHashItemThumbnail(item) &&
+          !hashedIdsRef.current.has(item.id) &&
+          !inFlightHashIdsRef.current.has(item.id),
+      );
+      if (stillPending) {
+        rekickTimer = window.setTimeout(() => {
+          if (!unmountedRef.current) {
+            setHashScanTick((t) => t + 1);
+          }
+        }, 120);
+      }
     });
 
     return () => {
       cancelled = true;
+      if (rekickTimer !== undefined) {
+        clearTimeout(rekickTimer);
+      }
     };
-  }, [dedupEligibleItems]);
+  }, [dedupEligibleItems, hashScanTick]);
 
   const activeVisualScanProgress = useMemo(() => {
     const targetItems =
@@ -500,6 +547,22 @@ export default function App() {
     [activeSelectedItems, maxZipImages, maxZipVideos],
   );
 
+  const isActivePlatformScanning = useMemo(() => {
+    const isLoadingActivePages =
+      isExtracting ||
+      (Boolean(autoLoadingJobUrl) &&
+        activePlatformJobs.some((j) => j.sourceUrl === autoLoadingJobUrl)) ||
+      (Boolean(loadingMoreJobUrl) &&
+        activePlatformJobs.some((j) => j.sourceUrl === loadingMoreJobUrl));
+    return isLoadingActivePages || Boolean(activeVisualScanProgress);
+  }, [
+    isExtracting,
+    autoLoadingJobUrl,
+    loadingMoreJobUrl,
+    activePlatformJobs,
+    activeVisualScanProgress,
+  ]);
+
   function buildExtractHeaders(includeIgSession: boolean): Record<string, string> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -621,6 +684,10 @@ export default function App() {
       });
     }
 
+    if (updatedJob?.status === 'error' && data.items.length === 0) {
+      throw new Error(updatedJob.message || 'Instagram paused loading more posts.');
+    }
+
     const mergedJob: ExtractionJob = {
       ...job,
       hasMore: Boolean(updatedJob?.hasMore && updatedJob?.nextCursor),
@@ -696,7 +763,7 @@ export default function App() {
 
         if (stepResult.addedCount === 0) {
           consecutiveEmptyPages += 1;
-          if (consecutiveEmptyPages >= 3) break;
+          if (consecutiveEmptyPages >= 5) break;
         } else {
           consecutiveEmptyPages = 0;
         }
@@ -719,8 +786,8 @@ export default function App() {
         showToast(
           'error',
           err instanceof Error
-            ? `${err.message} (${current.itemCount} posts kept)`
-            : `Paused at ${current.itemCount} posts.`,
+            ? `${err.message} (${current.itemCount} items kept)`
+            : `Paused at ${current.itemCount} items.`,
         );
       }
     } finally {
@@ -866,6 +933,15 @@ export default function App() {
             ? data.jobs[0].message
             : `Loaded ${data.items.length} ${data.items.length === 1 ? 'file' : 'files'}.`,
         );
+      } else if (autoStreamProfileJob) {
+        setTypeFilter('all');
+        showToast(
+          'success',
+          'No matching media on page 1 — scanning remaining profile pages...',
+        );
+        setIsExtracting(false);
+        void streamRemainingPages(autoStreamProfileJob);
+        return;
       } else {
         const firstIssue = data.jobs.find((j) => j.status !== 'ready');
         showToast(
@@ -1014,6 +1090,7 @@ export default function App() {
         hashedIdsRef.current.delete(id);
         inFlightHashIdsRef.current.delete(id);
         autoDeselectedDupIdsRef.current.delete(id);
+        activeDedupIdsRef.current.delete(id);
       });
       setVisualHashes((prev) => {
         const next = new Map(prev);
@@ -1054,7 +1131,7 @@ export default function App() {
   }
 
   function handleExportUrls() {
-    if (activeSelectedItems.length === 0) return;
+    if (activeSelectedItems.length === 0 || isActivePlatformScanning) return;
     const lines = activeSelectedItems.map((item) => item.mediaUrl).join('\n') + '\n';
     const blob = new Blob([lines], { type: 'text/plain;charset=utf-8' });
     const blobUrl = URL.createObjectURL(blob);
@@ -1094,9 +1171,10 @@ export default function App() {
     chunk: MediaItem[],
     partLabel?: string,
   ): Promise<Blob> {
+    const hasInstagramItems = chunk.some((item) => item.platform === 'instagram');
     const response = await fetch('/api/download/zip', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildExtractHeaders(hasInstagramItems),
       body: JSON.stringify({
         items: chunk.map((item) => ({
           id: item.id,
@@ -1108,6 +1186,7 @@ export default function App() {
           sourceUrl: item.sourceUrl,
           filename: item.filename,
           mediaType: item.mediaType,
+          indexInGroup: item.indexInGroup,
         })),
         options: zipOptions,
         partLabel,
@@ -1150,6 +1229,14 @@ export default function App() {
         part.items,
         `part-${part.partNumber}-of-${part.totalParts}`,
       );
+      const inspected = await inspectZipBlob(blob);
+      const packagedCount = inspected ? inspected.mediaCount : part.fileCount;
+      const skippedCount = Math.max(0, part.fileCount - packagedCount);
+
+      if (packagedCount === 0) {
+        throw new Error('None of the files in this part could be fetched upstream.');
+      }
+
       const blobUrl = URL.createObjectURL(blob);
       setZipParts((prev) =>
         prev.map((p) => {
@@ -1160,12 +1247,19 @@ export default function App() {
             status: 'downloaded',
             blobUrl,
             sizeBytes: blob.size,
+            packagedCount,
+            skippedCount,
             error: undefined,
           };
         }),
       );
       triggerBlobDownload(blobUrl, part.filename);
-      showToast('success', `Part ${part.partNumber} ready and downloaded.`);
+      showToast(
+        'success',
+        skippedCount > 0
+          ? `Part ${part.partNumber} downloaded (${packagedCount} of ${part.fileCount} files; ${skippedCount} unavailable upstream).`
+          : `Part ${part.partNumber} ready and downloaded (${packagedCount} files).`,
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Retry failed';
       setZipParts((prev) =>
@@ -1181,7 +1275,13 @@ export default function App() {
   }
 
   async function handleDownloadZip() {
-    if (activeSelectedItems.length === 0 || isBundlingZip) return;
+    if (
+      activeSelectedItems.length === 0 ||
+      isBundlingZip ||
+      isActivePlatformScanning
+    ) {
+      return;
+    }
 
     const chunks = buildSmartZipChunks(
       activeSelectedItems,
@@ -1201,13 +1301,27 @@ export default function App() {
       setZipProgressLabel('Packaging ZIP...');
       try {
         const blob = await buildZipPartBlob(chunk);
+        const inspected = await inspectZipBlob(blob);
+        const packagedCount = inspected ? inspected.mediaCount : chunk.length;
+        const skippedCount = Math.max(0, chunk.length - packagedCount);
+
+        if (packagedCount === 0) {
+          showToast(
+            'error',
+            'None of the selected files could be fetched from the remote host.',
+          );
+          return;
+        }
+
         const blobUrl = URL.createObjectURL(blob);
-        const filename = `${userSlug}-${activePlatform}-${chunk.length}-files.zip`;
+        const filename = `${userSlug}-${activePlatform}-${packagedCount}-files.zip`;
         triggerBlobDownload(blobUrl, filename);
         setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
         showToast(
           'success',
-          `Downloaded ${filename} (${chunk.length} ${chunk.length === 1 ? 'file' : 'files'}).`,
+          skippedCount > 0
+            ? `Downloaded ${packagedCount} of ${chunk.length} files (${skippedCount} unavailable upstream — see download-notes.txt).`
+            : `Downloaded ${filename} (${packagedCount} ${packagedCount === 1 ? 'file' : 'files'}).`,
         );
       } catch (err) {
         showToast(
@@ -1239,6 +1353,8 @@ export default function App() {
 
     let completedCount = 0;
     let failedCount = 0;
+    let totalPackagedFiles = 0;
+    let totalSkippedFiles = 0;
 
     try {
       for (let partIdx = 0; partIdx < initialParts.length; partIdx += 1) {
@@ -1260,16 +1376,33 @@ export default function App() {
           );
           if (stopZipRef.current) break;
 
+          const inspected = await inspectZipBlob(blob);
+          const packagedCount = inspected ? inspected.mediaCount : part.fileCount;
+          const skippedCount = Math.max(0, part.fileCount - packagedCount);
+
+          if (packagedCount === 0) {
+            throw new Error('None of the files in this part were reachable upstream.');
+          }
+
           const blobUrl = URL.createObjectURL(blob);
           setZipParts((prev) =>
             prev.map((p) =>
               p.partNumber === partNumber
-                ? { ...p, status: 'downloaded', blobUrl, sizeBytes: blob.size }
+                ? {
+                    ...p,
+                    status: 'downloaded',
+                    blobUrl,
+                    sizeBytes: blob.size,
+                    packagedCount,
+                    skippedCount,
+                  }
                 : p,
             ),
           );
           triggerBlobDownload(blobUrl, part.filename);
           completedCount += 1;
+          totalPackagedFiles += packagedCount;
+          totalSkippedFiles += skippedCount;
 
           // Space out automatic downloads to avoid browser burst throttling
           if (partIdx < initialParts.length - 1 && !stopZipRef.current) {
@@ -1289,17 +1422,22 @@ export default function App() {
       if (stopZipRef.current) {
         showToast(
           'success',
-          `Stopped after packaging ${completedCount} of ${chunks.length} ZIP parts.`,
+          `Stopped after packaging ${completedCount} of ${chunks.length} ZIP parts (${totalPackagedFiles} files).`,
         );
       } else if (failedCount > 0) {
         showToast(
           'error',
-          `Packaged ${completedCount}/${chunks.length} ZIP parts (${failedCount} failed — click Retry on failed parts).`,
+          `Packaged ${completedCount}/${chunks.length} ZIP parts (${totalPackagedFiles} files; ${failedCount} failed — click Retry on failed parts).`,
+        );
+      } else if (totalSkippedFiles > 0) {
+        showToast(
+          'success',
+          `All ${chunks.length} ZIP parts ready (${totalPackagedFiles} of ${activeSelectedItems.length} files; ${totalSkippedFiles} unavailable upstream). Click any part button if your browser blocked auto-save.`,
         );
       } else {
         showToast(
           'success',
-          `All ${chunks.length} ZIP parts ready (${activeSelectedItems.length} files). Click any part button if your browser blocked auto-save.`,
+          `All ${chunks.length} ZIP parts ready (${totalPackagedFiles} files). Click any part button if your browser blocked auto-save.`,
         );
       }
     } finally {

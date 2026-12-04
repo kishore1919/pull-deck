@@ -24,6 +24,9 @@ interface RedgifsGifNode {
 }
 
 let cachedToken: { value: string; expiresAt: number } | null = null;
+let tokenFetchPromise: Promise<string> | null = null;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function getRedgifsBearerToken(forceRefresh = false): Promise<string> {
   const now = Date.now();
@@ -31,40 +34,70 @@ async function getRedgifsBearerToken(forceRefresh = false): Promise<string> {
     return cachedToken.value;
   }
 
-  const { response } = await safeFetch(
-    'https://api.redgifs.com/v2/auth/temporary',
-    'extract',
-    {
-      headers: {
-        'User-Agent': REDGIFS_UA,
-        Accept: 'application/json',
-        Origin: 'https://www.redgifs.com',
-        Referer: 'https://www.redgifs.com/',
-      },
-    },
-    10000,
-  );
-
-  if (!response.ok) {
-    throw new Error(`RedGIFs temporary auth returned HTTP ${response.status}.`);
+  if (tokenFetchPromise) {
+    return tokenFetchPromise;
   }
 
-  const data = (await response.json()) as { token?: string };
-  if (!data.token) {
-    throw new Error('RedGIFs auth endpoint did not return an access token.');
-  }
+  tokenFetchPromise = (async () => {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const { response } = await safeFetch(
+        'https://api.redgifs.com/v2/auth/temporary',
+        'extract',
+        {
+          headers: {
+            'User-Agent': REDGIFS_UA,
+            Accept: 'application/json',
+            Origin: 'https://www.redgifs.com',
+            Referer: 'https://www.redgifs.com/',
+          },
+        },
+        10000,
+      );
 
-  cachedToken = {
-    value: data.token,
-    expiresAt: now + 25 * 60 * 1000,
-  };
-  return data.token;
+      if (response.status === 429 && attempt < 2) {
+        await response.body?.cancel().catch(() => {});
+        const retryAfterSec = Number(response.headers.get('retry-after') || 0);
+        const waitMs =
+          Number.isFinite(retryAfterSec) && retryAfterSec > 0
+            ? Math.min(retryAfterSec * 1000, 4000)
+            : 900 * (attempt + 1);
+        await sleep(waitMs);
+        continue;
+      }
+
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error(`RedGIFs temporary auth returned HTTP ${response.status}.`);
+      }
+
+      const data = (await response.json()) as { token?: string };
+      if (!data.token) {
+        throw new Error('RedGIFs auth endpoint did not return an access token.');
+      }
+
+      cachedToken = {
+        value: data.token,
+        expiresAt: Date.now() + 25 * 60 * 1000,
+      };
+      return data.token;
+    }
+
+    throw new Error('RedGIFs temporary auth rate-limited.');
+  })().finally(() => {
+    tokenFetchPromise = null;
+  });
+
+  return tokenFetchPromise;
 }
 
-async function fetchRedgifsApiJson<T>(url: string): Promise<T> {
+async function fetchRedgifsApiJson<T>(
+  url: string,
+  signal?: AbortSignal,
+): Promise<T> {
   let token = await getRedgifsBearerToken(false);
+  let refreshedAuth = false;
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
     const { response } = await safeFetch(
       url,
       'extract',
@@ -78,18 +111,39 @@ async function fetchRedgifsApiJson<T>(url: string): Promise<T> {
         },
       },
       12000,
+      4,
+      signal,
     );
 
-    if (response.status === 401 && attempt === 0) {
+    if (response.status === 401 && !refreshedAuth) {
+      await response.body?.cancel().catch(() => {});
+      refreshedAuth = true;
       token = await getRedgifsBearerToken(true);
       continue;
     }
 
-    if (response.status === 404) {
-      throw new Error('RedGIFs profile or clip was not found (404).');
+    if ((response.status === 429 || response.status >= 500) && attempt < 2) {
+      await response.body?.cancel().catch(() => {});
+      const retryAfterSec = Number(response.headers.get('retry-after') || 0);
+      const waitMs =
+        Number.isFinite(retryAfterSec) && retryAfterSec > 0
+          ? Math.min(retryAfterSec * 1000, 4500)
+          : (attempt === 0 ? 800 : 1800) + Math.floor(Math.random() * 250);
+      await sleep(waitMs);
+      continue;
+    }
+
+    if (response.status === 404 || response.status === 410) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(
+        response.status === 410
+          ? 'This RedGIFs profile or clip is no longer available (removed or suspended).'
+          : 'RedGIFs profile or clip was not found (404).',
+      );
     }
 
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       throw new Error(`RedGIFs API returned HTTP ${response.status}.`);
     }
 
@@ -151,8 +205,34 @@ export function extractRedgifsIdFromUrl(rawUrl: string): string | null {
   try {
     const parsed = new URL(rawUrl);
     if (!parsed.hostname.toLowerCase().endsWith('redgifs.com')) return null;
-    const match = parsed.pathname.match(/^\/(?:watch|ifr)\/([a-zA-Z0-9_-]+)/i);
-    return match ? match[1].toLowerCase() : null;
+    const watchMatch = parsed.pathname.match(/^\/(?:watch|ifr)\/([a-zA-Z0-9_-]+)/i);
+    if (watchMatch) return watchMatch[1].toLowerCase();
+    const mediaMatch = parsed.pathname.match(
+      /\/([a-zA-Z0-9]+?)(?:-(?:mobile|silent|hd|sd|large|poster))?\.(?:mp4|webm|jpg|jpeg|webp)$/i,
+    );
+    return mediaMatch ? mediaMatch[1].toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function extractRedgifsClipUrlsById(
+  gifId: string,
+  signal?: AbortSignal,
+): Promise<{ hd?: string; sd?: string } | null> {
+  try {
+    const cleanId = gifId.toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    if (!cleanId) return null;
+    const payload = await fetchRedgifsApiJson<{ gif?: RedgifsGifNode }>(
+      `https://api.redgifs.com/v2/gifs/${encodeURIComponent(cleanId)}`,
+      signal,
+    );
+    const urls = payload.gif?.urls;
+    if (!urls?.hd && !urls?.sd) return null;
+    return {
+      hd: urls.hd || undefined,
+      sd: urls.sd || undefined,
+    };
   } catch {
     return null;
   }

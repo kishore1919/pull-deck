@@ -25,7 +25,7 @@ import {
 } from './server/extractors/instaloaderBridge.ts';
 import { extractRedditUrl } from './server/extractors/reddit.ts';
 import {
-  extractRedgifsClipById,
+  extractRedgifsClipUrlsById,
   extractRedgifsIdFromUrl,
   extractRedgifsUrl,
 } from './server/extractors/redgifs.ts';
@@ -37,8 +37,8 @@ import {
 
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_BATCH_URLS = 25;
-const MAX_ZIP_ITEMS = 60;
-const MAX_ZIP_VIDEO_ITEMS = 25;
+const MAX_ZIP_ITEMS = 150;
+const MAX_ZIP_VIDEO_ITEMS = 12;
 const MAX_PROFILE_LIMIT = 500;
 const PLATFORM_OPTIMAL_PAGE_SIZE = {
   reddit: 100,
@@ -46,7 +46,7 @@ const PLATFORM_OPTIMAL_PAGE_SIZE = {
   instagram: 30,
 } as const;
 const EXTRACT_CONCURRENCY = 4;
-const ZIP_FETCH_CONCURRENCY = 4;
+const ZIP_FETCH_CONCURRENCY = 6;
 const ALREADY_COMPRESSED_EXT_RE = /\.(mp4|webm|jpg|jpeg|png|webp|gif)$/i;
 const ALLOWED_PROXY_CONTENT_TYPES = [
   'image/',
@@ -72,19 +72,122 @@ function sanitizeInstagramSessionHeader(raw: unknown): string | undefined {
 function buildUpstreamMediaHeaders(mediaUrl: string): Record<string, string> {
   const headers: Record<string, string> = {
     'User-Agent':
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    Accept: 'image/*,video/*,*/*;q=0.8',
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
+    Accept: 'image/avif,image/webp,image/apng,image/*,video/*,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
   };
   try {
     const host = new URL(mediaUrl).hostname.toLowerCase();
     if (host === 'redgifs.com' || host.endsWith('.redgifs.com')) {
       headers.Referer = 'https://www.redgifs.com/';
       headers.Origin = 'https://www.redgifs.com';
+    } else if (
+      host === 'cdninstagram.com' ||
+      host.endsWith('.cdninstagram.com') ||
+      host === 'fbcdn.net' ||
+      host.endsWith('.fbcdn.net') ||
+      host === 'instagram.com' ||
+      host.endsWith('.instagram.com')
+    ) {
+      headers.Referer = 'https://www.instagram.com/';
+    } else if (
+      host === 'redd.it' ||
+      host.endsWith('.redd.it') ||
+      host === 'redditmedia.com' ||
+      host.endsWith('.redditmedia.com') ||
+      host === 'reddit.com' ||
+      host.endsWith('.reddit.com')
+    ) {
+      headers.Referer = 'https://www.reddit.com/';
     }
   } catch {
     // ignore
   }
   return headers;
+}
+
+function inferExtensionFromContentType(
+  contentType: string,
+  fallbackExt: string,
+): string {
+  const mime = contentType.split(';', 1)[0].trim().toLowerCase();
+  if (mime === 'video/mp4') return 'mp4';
+  if (mime === 'video/webm') return 'webm';
+  if (mime === 'image/jpeg' || mime === 'image/jpg') return 'jpg';
+  if (mime === 'image/png') return 'png';
+  if (mime === 'image/webp') return 'webp';
+  if (mime === 'image/gif') return 'gif';
+  return fallbackExt;
+}
+
+function alignFilenameWithContentType(
+  rawFilename: string,
+  contentType: string,
+  fallbackExt: string,
+): string {
+  const inferred = inferExtensionFromContentType(contentType, '');
+  const safeBase = sanitizeFilename(rawFilename, inferred || fallbackExt);
+  if (!inferred) return safeBase;
+  const currentExt = safeBase.split('.').pop()?.toLowerCase() || '';
+  if (
+    currentExt === inferred ||
+    (currentExt === 'jpeg' && inferred === 'jpg')
+  ) {
+    return safeBase;
+  }
+  const stem = safeBase.replace(/\.[^.]+$/, '');
+  return sanitizeFilename(`${stem}.${inferred}`, inferred);
+}
+
+function getAlternateRedditImageExtUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname.toLowerCase() !== 'i.redd.it') return null;
+    if (/\.jpg$/i.test(parsed.pathname)) {
+      parsed.pathname = parsed.pathname.replace(/\.jpg$/i, '.jpeg');
+      return parsed.toString();
+    }
+    if (/\.jpeg$/i.test(parsed.pathname)) {
+      parsed.pathname = parsed.pathname.replace(/\.jpeg$/i, '.jpg');
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function getLowerResRedditVideoUrls(rawUrl: string): string[] {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname.toLowerCase() !== 'v.redd.it') return [];
+    const match = parsed.pathname.match(/^(.*\/)(CMAF|DASH)_(\d+)\.mp4$/i);
+    if (!match) return [];
+    const [, prefix, variant, resStr] = match;
+    const currentRes = Number(resStr);
+    const ladder = [1080, 720, 480, 360];
+    const altVariant = variant.toUpperCase() === 'CMAF' ? 'DASH' : 'CMAF';
+    const candidates: string[] = [];
+
+    // Try alternate container at same resolution first (handles CMAF<->DASH mismatch)
+    const sameResAlt = new URL(parsed.toString());
+    sameResAlt.pathname = `${prefix}${altVariant}_${currentRes}.mp4`;
+    candidates.push(sameResAlt.toString());
+
+    for (const nextRes of ladder) {
+      if (nextRes >= currentRes) continue;
+      const sameVar = new URL(parsed.toString());
+      sameVar.pathname = `${prefix}${variant.toUpperCase()}_${nextRes}.mp4`;
+      candidates.push(sameVar.toString());
+
+      const altVar = new URL(parsed.toString());
+      altVar.pathname = `${prefix}${altVariant}_${nextRes}.mp4`;
+      candidates.push(altVar.toString());
+    }
+    return candidates;
+  } catch {
+    return [];
+  }
 }
 
 async function runWithConcurrency<T, R>(
@@ -302,7 +405,7 @@ async function startServer() {
     }
 
     try {
-      const { response } = await safeFetch(
+      let { response } = await safeFetch(
         rawUrl,
         'media',
         {
@@ -310,6 +413,21 @@ async function startServer() {
         },
         15000,
       );
+
+      if (response.status === 404) {
+        const altRedditUrl = getAlternateRedditImageExtUrl(rawUrl);
+        if (altRedditUrl) {
+          await response.body?.cancel().catch(() => {});
+          ({ response } = await safeFetch(
+            altRedditUrl,
+            'media',
+            {
+              headers: buildUpstreamMediaHeaders(altRedditUrl),
+            },
+            15000,
+          ));
+        }
+      }
 
       if (!response.ok || !response.body) {
         res.status(502).json({ error: `Upstream media host returned HTTP ${response.status}.` });
@@ -345,16 +463,11 @@ async function startServer() {
       }
 
       if (isDownload) {
-        const inferredExt = contentType.includes('mp4')
-          ? 'mp4'
-          : contentType.includes('png')
-            ? 'png'
-            : contentType.includes('webp')
-              ? 'webp'
-              : contentType.includes('gif')
-                ? 'gif'
-                : 'jpg';
-        const safeName = sanitizeFilename(requestedName, inferredExt);
+        const safeName = alignFilenameWithContentType(
+          requestedName,
+          contentType,
+          inferExtensionFromContentType(contentType, 'jpg'),
+        );
         res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
       }
 
@@ -463,57 +576,211 @@ async function startServer() {
     });
     archive.pipe(res);
 
+    const instagramSessionId = sanitizeInstagramSessionHeader(
+      req.header('x-instagram-session'),
+    );
+    const zipAbort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        zipAbort.abort();
+      }
+    });
+
     const usedPaths = new Set<string>();
     const manifestEntries: Array<Record<string, unknown>> = [];
     const skippedNotes: string[] = [];
-    const MAX_SINGLE_ZIP_FILE_BYTES = 80 * 1024 * 1024;
-    const MAX_TOTAL_ZIP_BYTES = 300 * 1024 * 1024;
+    const MAX_SINGLE_ZIP_FILE_BYTES = 200 * 1024 * 1024;
+    const MAX_TOTAL_ZIP_BYTES = 750 * 1024 * 1024;
     let totalBundledBytes = 0;
+
+    // Share one Instagram post re-hydration promise per sourceUrl across slides in the same ZIP
+    const instagramRefreshCache = new Map<string, Promise<MediaItem[]>>();
+
+    async function refreshInstagramPostItems(sourceUrl: string): Promise<MediaItem[]> {
+      if (!sourceUrl) return [];
+      const classified = classifyUrl(sourceUrl);
+      if (
+        !classified.valid ||
+        classified.platform !== 'instagram' ||
+        (classified.contentType !== 'ig_post' && classified.contentType !== 'ig_reel')
+      ) {
+        return [];
+      }
+      const cacheKey = classified.normalized;
+      let pending = instagramRefreshCache.get(cacheKey);
+      if (!pending) {
+        pending = extractInstagramUrl(
+          classified.normalized,
+          classified.contentType,
+          'zip-refresh',
+          10,
+          undefined,
+          1,
+          instagramSessionId,
+          'all',
+        )
+          .then((res) => res.items)
+          .catch(() => []);
+        instagramRefreshCache.set(cacheKey, pending);
+      }
+      return pending;
+    }
+
+    function pickRefreshedInstagramUrl(
+      refreshedItems: MediaItem[],
+      item: ZipDownloadRequest['items'][number],
+    ): string | null {
+      if (refreshedItems.length === 0) return null;
+      if (typeof item.indexInGroup === 'number' && item.indexInGroup >= 1) {
+        const byIndex = refreshedItems.find(
+          (r) => r.indexInGroup === item.indexInGroup && r.mediaType === item.mediaType,
+        );
+        if (byIndex?.mediaUrl) return byIndex.mediaUrl;
+        const byIndexAny = refreshedItems.find(
+          (r) => r.indexInGroup === item.indexInGroup,
+        );
+        if (byIndexAny?.mediaUrl) return byIndexAny.mediaUrl;
+      }
+      // Fallback: match slide index encoded in filename (e.g. user_shortcode_02.jpg)
+      const slideMatch = item.filename.match(/_(\d{2})\.[^.]+$/);
+      if (slideMatch) {
+        const slideIdx = Number(slideMatch[1]);
+        const bySlide = refreshedItems.find((r) => r.indexInGroup === slideIdx);
+        if (bySlide?.mediaUrl) return bySlide.mediaUrl;
+      }
+      const byType = refreshedItems.find((r) => r.mediaType === item.mediaType);
+      return byType?.mediaUrl || refreshedItems[0]?.mediaUrl || null;
+    }
 
     async function fetchMediaBufferWithRetry(
       item: ZipDownloadRequest['items'][number],
-    ): Promise<{ ok: true; buffer: Buffer } | { ok: false; reason: string }> {
+    ): Promise<
+      | { ok: true; buffer: Buffer; contentType: string }
+      | { ok: false; reason: string }
+    > {
       let targetUrl = item.mediaUrl;
       let refreshedRedgifs = false;
+      let redgifsSdFallbackUrl: string | null = null;
+      let triedRedgifsSd = false;
+      let refreshedInstagram = false;
+      let triedAltRedditExt = false;
+      const redditVideoFallbacks = getLowerResRedditVideoUrls(item.mediaUrl);
+      let redditVideoFallbackIdx = 0;
 
-      for (let attempt = 0; attempt < 2; attempt += 1) {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (zipAbort.signal.aborted || res.destroyed) {
+          return { ok: false, reason: 'cancelled' };
+        }
         try {
-          const { response } = await safeFetch(
+          const { response, finalUrl } = await safeFetch(
             targetUrl,
             'media',
             {
               headers: buildUpstreamMediaHeaders(targetUrl),
             },
-            35000,
+            45000,
+            4,
+            zipAbort.signal,
           );
 
-          // RedGIFs CDN URLs have signed expiring tokens; refresh once via API if expired
+          // Skip Imgur deleted placeholder redirects
+          if (finalUrl.toLowerCase().includes('/removed.')) {
+            await response.body?.cancel().catch(() => {});
+            return { ok: false, reason: 'removed upstream' };
+          }
+
+          // Reddit gallery images on i.redd.it may live at .jpeg instead of .jpg (or vice versa)
+          if (response.status === 404 && !triedAltRedditExt) {
+            const altUrl = getAlternateRedditImageExtUrl(targetUrl);
+            if (altUrl) {
+              await response.body?.cancel().catch(() => {});
+              triedAltRedditExt = true;
+              targetUrl = altUrl;
+              attempt -= 1;
+              continue;
+            }
+          }
+
+          // Reddit v.redd.it video fallback ladder (CMAF<->DASH, 1080->720->480->360)
+          if (
+            (response.status === 403 || response.status === 404) &&
+            redditVideoFallbackIdx < redditVideoFallbacks.length
+          ) {
+            await response.body?.cancel().catch(() => {});
+            targetUrl = redditVideoFallbacks[redditVideoFallbackIdx];
+            redditVideoFallbackIdx += 1;
+            attempt -= 1;
+            continue;
+          }
+
+          // RedGIFs CDN URLs have signed expiring tokens; refresh via API and allow HD -> SD fallback
+          const isRedgifsMedia =
+            item.platform === 'redgifs' ||
+            /redgifs\.com/i.test(item.sourceUrl || '') ||
+            /redgifs\.com/i.test(targetUrl);
           if (
             !response.ok &&
-            !refreshedRedgifs &&
             (response.status === 401 ||
               response.status === 403 ||
               response.status === 404 ||
               response.status === 410) &&
-            (item.platform === 'redgifs' || /redgifs\.com/i.test(item.sourceUrl || targetUrl))
+            isRedgifsMedia
           ) {
             await response.body?.cancel().catch(() => {});
-            refreshedRedgifs = true;
-            const gifId = extractRedgifsIdFromUrl(item.sourceUrl);
-            if (gifId) {
-              const fresh = await extractRedgifsClipById(gifId, 'zip-refresh');
-              if (fresh?.mediaUrl && fresh.mediaUrl !== targetUrl) {
-                targetUrl = fresh.mediaUrl;
-                continue;
+            if (!refreshedRedgifs) {
+              refreshedRedgifs = true;
+              const gifId =
+                extractRedgifsIdFromUrl(item.sourceUrl || '') ||
+                extractRedgifsIdFromUrl(targetUrl);
+              if (gifId) {
+                const fresh = await extractRedgifsClipUrlsById(gifId, zipAbort.signal);
+                if (fresh) {
+                  if (fresh.sd) redgifsSdFallbackUrl = fresh.sd;
+                  const nextUrl =
+                    fresh.hd && fresh.hd !== targetUrl ? fresh.hd : fresh.sd;
+                  if (nextUrl && nextUrl !== targetUrl) {
+                    if (nextUrl === fresh.sd) triedRedgifsSd = true;
+                    targetUrl = nextUrl;
+                    attempt -= 1;
+                    continue;
+                  }
+                }
               }
+            }
+            if (!triedRedgifsSd && redgifsSdFallbackUrl && redgifsSdFallbackUrl !== targetUrl) {
+              triedRedgifsSd = true;
+              targetUrl = redgifsSdFallbackUrl;
+              attempt -= 1;
+              continue;
+            }
+          }
+
+          // Instagram signed CDN URLs expire during long scans or multi-part ZIPs; refresh once on demand
+          if (
+            !response.ok &&
+            !refreshedInstagram &&
+            item.platform === 'instagram' &&
+            (response.status === 401 ||
+              response.status === 403 ||
+              response.status === 404 ||
+              response.status === 410)
+          ) {
+            await response.body?.cancel().catch(() => {});
+            refreshedInstagram = true;
+            const refreshedItems = await refreshInstagramPostItems(item.sourceUrl);
+            const freshUrl = pickRefreshedInstagramUrl(refreshedItems, item);
+            if (freshUrl && freshUrl !== targetUrl) {
+              targetUrl = freshUrl;
+              attempt -= 1;
+              continue;
             }
           }
 
           if (!response.ok || !response.body) {
             await response.body?.cancel().catch(() => {});
             const retryable = response.status === 429 || response.status >= 500;
-            if (retryable && attempt === 0) {
-              await new Promise((r) => setTimeout(r, 600));
+            if (retryable && attempt < 2) {
+              await new Promise((r) => setTimeout(r, attempt === 0 ? 700 : 1600));
               continue;
             }
             return { ok: false, reason: `upstream returned HTTP ${response.status}` };
@@ -531,24 +798,56 @@ async function startServer() {
           const declaredBytes = Number(response.headers.get('content-length') || 0);
           if (declaredBytes > MAX_SINGLE_ZIP_FILE_BYTES) {
             await response.body?.cancel().catch(() => {});
-            return { ok: false, reason: 'exceeded 80 MB single-file limit' };
+            if (redditVideoFallbackIdx < redditVideoFallbacks.length) {
+              targetUrl = redditVideoFallbacks[redditVideoFallbackIdx];
+              redditVideoFallbackIdx += 1;
+              attempt -= 1;
+              continue;
+            }
+            if (isRedgifsMedia && !triedRedgifsSd) {
+              triedRedgifsSd = true;
+              if (!redgifsSdFallbackUrl) {
+                const gifId =
+                  extractRedgifsIdFromUrl(item.sourceUrl || '') ||
+                  extractRedgifsIdFromUrl(targetUrl);
+                if (gifId) {
+                  const fresh = await extractRedgifsClipUrlsById(gifId, zipAbort.signal);
+                  if (fresh?.sd) redgifsSdFallbackUrl = fresh.sd;
+                }
+              }
+              if (redgifsSdFallbackUrl && redgifsSdFallbackUrl !== targetUrl) {
+                targetUrl = redgifsSdFallbackUrl;
+                attempt -= 1;
+                continue;
+              }
+            }
+            return { ok: false, reason: 'exceeded 200 MB single-file limit' };
           }
 
           const arrayBuf = await response.arrayBuffer();
           if (arrayBuf.byteLength === 0) {
-            if (attempt === 0) {
-              await new Promise((r) => setTimeout(r, 400));
+            if (attempt < 2) {
+              await new Promise((r) => setTimeout(r, 500));
               continue;
             }
             return { ok: false, reason: 'upstream returned empty body' };
           }
           if (arrayBuf.byteLength > MAX_SINGLE_ZIP_FILE_BYTES) {
-            return { ok: false, reason: 'exceeded 80 MB single-file limit' };
+            if (redditVideoFallbackIdx < redditVideoFallbacks.length) {
+              targetUrl = redditVideoFallbacks[redditVideoFallbackIdx];
+              redditVideoFallbackIdx += 1;
+              attempt -= 1;
+              continue;
+            }
+            return { ok: false, reason: 'exceeded 200 MB single-file limit' };
           }
-          return { ok: true, buffer: Buffer.from(arrayBuf) };
+          return { ok: true, buffer: Buffer.from(arrayBuf), contentType };
         } catch (err) {
-          if (attempt === 0) {
-            await new Promise((r) => setTimeout(r, 600));
+          if (zipAbort.signal.aborted || res.destroyed) {
+            return { ok: false, reason: 'cancelled' };
+          }
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, attempt === 0 ? 700 : 1500));
             continue;
           }
           return {
@@ -561,30 +860,36 @@ async function startServer() {
       return { ok: false, reason: 'upstream fetch failed' };
     }
 
-    // Fetch media in bounded batches of 4 so RedGIFs HD video parts assemble rapidly without timeouts
-    for (let batchStart = 0; batchStart < items.length; batchStart += ZIP_FETCH_CONCURRENCY) {
-      if (res.destroyed) break;
-      const batch = items.slice(batchStart, batchStart + ZIP_FETCH_CONCURRENCY);
-      const fetched = await Promise.all(
-        batch.map(async (item) => ({
-          item,
-          result: await fetchMediaBufferWithRetry(item),
-        })),
-      );
+    // Continuous 6-worker sliding-window pool so slow videos never block faster downloads
+    let itemCursor = 0;
 
-      for (const { item, result } of fetched) {
+    async function zipWorker() {
+      while (itemCursor < items.length) {
+        if (zipAbort.signal.aborted || res.destroyed) break;
+        const item = items[itemCursor];
+        itemCursor += 1;
+
+        const result = await fetchMediaBufferWithRetry(item);
+        if (zipAbort.signal.aborted || res.destroyed) break;
+
         if (!result.ok) {
-          skippedNotes.push(`${item.filename}: ${result.reason}`);
+          if (result.reason !== 'cancelled') {
+            skippedNotes.push(`${item.filename}: ${result.reason}`);
+          }
           continue;
         }
 
         if (totalBundledBytes + result.buffer.byteLength > MAX_TOTAL_ZIP_BYTES) {
-          skippedNotes.push(`${item.filename}: exceeded 300 MB ZIP part limit`);
+          skippedNotes.push(`${item.filename}: exceeded 750 MB ZIP part limit`);
           continue;
         }
 
         const fallbackExt = item.mediaType === 'video' ? 'mp4' : 'jpg';
-        const safeName = sanitizeFilename(item.filename, fallbackExt);
+        const safeName = alignFilenameWithContentType(
+          item.filename,
+          result.contentType,
+          fallbackExt,
+        );
         const userFolder = sanitizeFolderSegment(
           extractCleanUser(item) || item.sourceContainer,
           'media',
@@ -621,6 +926,17 @@ async function startServer() {
           sourceUrl: item.sourceUrl,
         });
       }
+    }
+
+    const poolWorkers = Array.from(
+      { length: Math.min(ZIP_FETCH_CONCURRENCY, items.length) },
+      () => zipWorker(),
+    );
+    await Promise.all(poolWorkers);
+
+    if (zipAbort.signal.aborted || res.destroyed) {
+      archive.abort();
+      return;
     }
 
     if (includeMetadataJson) {

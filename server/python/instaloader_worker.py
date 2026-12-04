@@ -28,6 +28,7 @@ import re
 import sys
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -37,6 +38,7 @@ from instaloader import exceptions as ig_exc
 USERNAME_RE = re.compile(r"^[a-zA-Z0-9._]{1,30}$")
 SHORTCODE_RE = re.compile(r"^[a-zA-Z0-9_-]{4,40}$")
 MAX_CURSOR_DECOMPRESSED_BYTES = 128 * 1024
+IG_WEB_APP_ID = "936619743392459"
 POLARIS_PROFILE_POSTS_DOC_ID = "29483846714553007"
 POLARIS_PROFILE_ROOT_DOC_ID = "27981003384861049"
 POLARIS_USER_INFO_DOC_ID = "27937681195819736"
@@ -168,6 +170,7 @@ def sanitize_session_id(raw: Any) -> Optional[str]:
 def build_loader(
     user_agent: Optional[str] = None,
     session_id: Optional[str] = None,
+    request_timeout: float = 14.0,
 ) -> instaloader.Instaloader:
     """Initialize Instaloader in strictly stateless, non-sleeping, memory-only mode."""
     ua = user_agent or random.choice(USER_AGENTS)
@@ -184,7 +187,7 @@ def build_loader(
         save_metadata=False,
         compress_json=False,
         max_connection_attempts=1,
-        request_timeout=14.0,
+        request_timeout=request_timeout,
         fatal_status_codes=[400, 401, 403, 429],
         iphone_support=bool(clean_sid),
     )
@@ -631,7 +634,18 @@ def serialize_instaloader_post(
     shortcode = post.shortcode or "post"
     caption = clean_caption(post.caption, "")
     created_at = post.date_utc.isoformat() + "Z" if getattr(post, "date_utc", None) else None
-    post_url = f"https://www.instagram.com/p/{shortcode}/" if shortcode else default_source_url
+    raw_node = getattr(post, "_node", None)
+    product_type = (
+        str(raw_node.get("product_type") or "").lower()
+        if isinstance(raw_node, dict)
+        else ""
+    )
+    is_reel = product_type == "clips"
+    post_url = (
+        f"https://www.instagram.com/{'reel' if is_reel else 'p'}/{shortcode}/"
+        if shortcode
+        else default_source_url
+    )
 
     if post.typename == "GraphSidecar":
         nodes = list(post.get_sidecar_nodes())
@@ -654,6 +668,7 @@ def serialize_instaloader_post(
                     "index": idx,
                     "total": total,
                     "createdAt": created_at,
+                    "igCategory": "video" if is_video else "photo",
                 }
             )
         if items:
@@ -664,19 +679,21 @@ def serialize_instaloader_post(
     thumb_url = post.url or media_url
     if media_url:
         duration = getattr(post, "video_duration", None)
+        ig_category = "reel" if is_reel else ("video" if is_video else "photo")
         items.append(
             {
                 "mediaType": "video" if is_video else "image",
                 "mediaUrl": media_url,
                 "thumbnailUrl": thumb_url,
                 "username": username,
-                "title": caption or f"Instagram {'Reel' if is_video else 'Post'} ({shortcode})",
+                "title": caption or f"Instagram {'Reel' if is_reel else ('Video' if is_video else 'Post')} ({shortcode})",
                 "shortcodeOrId": shortcode,
                 "sourceUrl": post_url,
                 "index": 1,
                 "total": 1,
                 "durationSec": round(duration) if isinstance(duration, (int, float)) else None,
                 "createdAt": created_at,
+                "igCategory": ig_category,
             }
         )
     return items
@@ -999,6 +1016,7 @@ def extract_post_from_embed(
     shortcode: str,
     source_url: str,
     content_type: str,
+    timeout: float = 12.0,
 ) -> List[Dict[str, Any]]:
     """
     Layer 3: Instaloader session public embed parser (/p/{shortcode}/embed/captioned/).
@@ -1017,7 +1035,7 @@ def extract_post_from_embed(
                 "Accept": "text/html,application/xhtml+xml",
                 "Accept-Language": "en-US,en;q=0.9",
             },
-            timeout=12.0,
+            timeout=timeout,
             allow_redirects=True,
         )
     except Exception:
@@ -1261,6 +1279,7 @@ def extract_post(
     source_url: str,
     content_type: str,
     media_id: Optional[str] = None,
+    fast_batch: bool = False,
 ) -> Dict[str, Any]:
     if not SHORTCODE_RE.match(shortcode):
         return {"ok": False, "error": "Invalid Instagram post shortcode."}
@@ -1268,45 +1287,95 @@ def extract_post(
     last_error: Optional[str] = None
     rate_limited = False
 
+    def tag_reel_category(items_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if content_type == "ig_reel":
+            for it in items_list:
+                if it.get("mediaType") == "video":
+                    it["igCategory"] = "reel"
+        return items_list
+
+    # When an authenticated session is active, try Post.from_shortcode first so followed private posts succeed
+    tried_native_first = False
+    if not fast_batch and getattr(loader.context, "is_logged_in", False):
+        tried_native_first = True
+        try:
+            post = instaloader.Post.from_shortcode(loader.context, shortcode)
+            items = serialize_instaloader_post(post, source_url)
+            if items:
+                return {
+                    "ok": True,
+                    "items": tag_reel_category(items),
+                    "hasMore": False,
+                    "strategyUsed": "instaloader_session_graphql",
+                }
+        except ig_exc.QueryReturnedNotFoundException:
+            return {"ok": False, "error": "Instagram post or reel was not found."}
+        except (ig_exc.TooManyRequestsException, ig_exc.LoginRequiredException) as exc:
+            rate_limited = True
+            last_error = str(exc)
+        except Exception as exc:
+            last_error = str(exc)
+
     # Layer 1: Instaloader logged-out Polaris Post Root GraphQL (full video & carousel slides)
     polaris_items, polaris_rl = extract_post_from_polaris_graphql(
         loader, shortcode, source_url, media_id=media_id
     )
     if polaris_items:
-        if content_type == "ig_reel":
-            for it in polaris_items:
-                if it.get("mediaType") == "video":
-                    it["igCategory"] = "reel"
         return {
             "ok": True,
-            "items": polaris_items,
+            "items": tag_reel_category(polaris_items),
             "hasMore": False,
             "strategyUsed": "instaloader_polaris_post",
         }
     if polaris_rl:
         rate_limited = True
 
-    # Layer 2: Native Instaloader Post.from_shortcode (modern doc_id GraphQL)
-    try:
-        post = instaloader.Post.from_shortcode(loader.context, shortcode)
-        items = serialize_instaloader_post(post, source_url)
-        if items:
+    # Fast-batch mode (used during profile timeline hydration): never burn 40s+ on slow L2/L3 cascades
+    if fast_batch:
+        if rate_limited:
+            return {
+                "ok": False,
+                "rateLimited": True,
+                "error": "Instagram throttled post hydration.",
+            }
+        embed_items = extract_post_from_embed(
+            loader, shortcode, source_url, content_type, timeout=7.0
+        )
+        if embed_items:
             return {
                 "ok": True,
-                "items": items,
+                "items": tag_reel_category(embed_items),
                 "hasMore": False,
-                "strategyUsed": "instaloader_graphql",
+                "strategyUsed": "instaloader_embed_fast",
             }
-    except ig_exc.QueryReturnedNotFoundException:
-        return {"ok": False, "error": "Instagram post or reel was not found."}
-    except (ig_exc.TooManyRequestsException, ig_exc.LoginRequiredException) as exc:
-        rate_limited = True
-        last_error = str(exc)
-    except Exception as exc:
-        msg = str(exc)
-        if any(tok in msg for tok in ("401", "403", "429", "1675004", "Rate limit")):
+        return {
+            "ok": False,
+            "rateLimited": False,
+            "error": "Post hydration missed in fast-batch mode.",
+        }
+
+    # Layer 2: Native Instaloader Post.from_shortcode (modern doc_id GraphQL)
+    if not tried_native_first:
+        try:
+            post = instaloader.Post.from_shortcode(loader.context, shortcode)
+            items = serialize_instaloader_post(post, source_url)
+            if items:
+                return {
+                    "ok": True,
+                    "items": tag_reel_category(items),
+                    "hasMore": False,
+                    "strategyUsed": "instaloader_graphql",
+                }
+        except ig_exc.QueryReturnedNotFoundException:
+            return {"ok": False, "error": "Instagram post or reel was not found."}
+        except (ig_exc.TooManyRequestsException, ig_exc.LoginRequiredException) as exc:
             rate_limited = True
-        last_error = msg
+            last_error = str(exc)
+        except Exception as exc:
+            msg = str(exc)
+            if any(tok in msg for tok in ("401", "403", "429", "1675004", "Rate limit")):
+                rate_limited = True
+            last_error = msg
 
     # Layer 3: Instaloader session SSR page-data JSON tree walk
     ssr_items, og_html_or_strategy = extract_post_from_ssr_html(
@@ -1315,22 +1384,22 @@ def extract_post(
     if ssr_items:
         return {
             "ok": True,
-            "items": ssr_items,
+            "items": tag_reel_category(ssr_items),
             "hasMore": False,
             "strategyUsed": "instaloader_ssr",
         }
 
-    # Layer 3: Instaloader session public embed parser
+    # Layer 4: Instaloader session public embed parser
     embed_items = extract_post_from_embed(loader, shortcode, source_url, content_type)
     if embed_items:
         return {
             "ok": True,
-            "items": embed_items,
+            "items": tag_reel_category(embed_items),
             "hasMore": False,
             "strategyUsed": "instaloader_embed",
         }
 
-    # Layer 4: Public OpenGraph fallback
+    # Layer 5: Public OpenGraph fallback
     og_items = extract_post_from_opengraph(
         og_html_or_strategy if og_html_or_strategy != "instaloader_ssr" else None,
         shortcode,
@@ -1340,7 +1409,7 @@ def extract_post(
     if og_items:
         return {
             "ok": True,
-            "items": og_items,
+            "items": tag_reel_category(og_items),
             "hasMore": False,
             "strategyUsed": "instaloader_opengraph",
         }
@@ -1359,8 +1428,8 @@ def extract_post(
 def node_needs_hydration(node: Dict[str, Any]) -> bool:
     """
     Determine if a Polaris timeline node needs per-post hydration.
-    Single images with display_uri/image_versions2 need ZERO extra requests!
-    Only multi-slide carousels or videos missing direct child/video URLs hydrate.
+    Hydrates carousels missing child slides, videos/reels missing MP4 URLs,
+    and single photos whose timeline node only carries a low-res cropped thumbnail.
     """
     media_type = node.get("media_type")
     typename = str(node.get("__typename") or "")
@@ -1369,6 +1438,10 @@ def node_needs_hydration(node: Dict[str, Any]) -> bool:
     has_video = bool(
         (isinstance(node.get("video_versions"), list) and len(node["video_versions"]) > 0)
         or node.get("video_url")
+    )
+    has_full_images = bool(
+        isinstance((node.get("image_versions2") or {}).get("candidates"), list)
+        and len((node.get("image_versions2") or {}).get("candidates") or []) > 0
     )
 
     is_carousel = (
@@ -1384,28 +1457,39 @@ def node_needs_hydration(node: Dict[str, Any]) -> bool:
     if is_video and not has_video:
         return True
 
+    # Single-photo timeline nodes without image_versions2 often carry s640x640 crops or omitted display_uri
+    if not has_full_images:
+        disp = str(node.get("display_uri") or node.get("display_url") or "")
+        if not disp or any(tok in disp for tok in ("s640x640", "p640x640", "s480x480", "s320x320")):
+            return True
+
     return False
 
 
 def compact_edge_for_cursor(edge: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Strip bloated fields so leftover page-1 edges fit compactly inside cursor tokens."""
+    """Strip bloated signed CDN URLs so buffered edges stay tiny inside cursor tokens."""
     node = edge.get("node") if isinstance(edge, dict) else None
     if not isinstance(node, dict):
         return None
-    cap = node.get("caption")
-    cap_text = cap.get("text", "") if isinstance(cap, dict) else (cap if isinstance(cap, str) else "")
+    code = node.get("code") or node.get("shortcode")
+    pk = node.get("pk")
     compact_node: Dict[str, Any] = {
         "__typename": node.get("__typename"),
-        "pk": node.get("pk"),
-        "code": node.get("code") or node.get("shortcode"),
+        "pk": pk,
+        "code": code,
         "media_type": node.get("media_type"),
         "product_type": node.get("product_type"),
-        "display_uri": node.get("display_uri") or node.get("display_url"),
     }
+    # Only keep display_uri when code is missing (otherwise hydration fetches fresh HD URLs via code/pk)
+    if not code:
+        disp = node.get("display_uri") or node.get("display_url")
+        if disp:
+            compact_node["display_uri"] = disp
     if isinstance(node.get("carousel_media_count"), int):
         compact_node["carousel_media_count"] = node["carousel_media_count"]
-    if cap_text:
-        compact_node["caption"] = {"text": cap_text[:140]}
+    ts = node.get("taken_at") or node.get("taken_at_timestamp")
+    if isinstance(ts, (int, float)):
+        compact_node["taken_at"] = ts
     return {"node": compact_node}
 
 
@@ -1531,72 +1615,119 @@ def serialize_polaris_timeline_edges(
     edges: List[Dict[str, Any]],
     username: str,
     source_url: str,
-) -> Tuple[List[Dict[str, Any]], bool]:
+    scope: str = "all",
+) -> Tuple[List[Dict[str, Any]], bool, List[Dict[str, Any]]]:
     """
-    Serializes Polaris timeline nodes directly (avoiding the N+1 GraphQL storm).
-    Hydrates video/carousel nodes via PolarisLoggedOutDesktopWWWPostRootContentQuery
-    with a wall-clock budget and circuit breaker so profiles load fast and reliably.
+    Concurrently hydrates Polaris timeline posts (carousels, reels, videos, and full-HD photos)
+    via PolarisLoggedOutDesktopWWWPostRootContentQuery using a bounded ThreadPoolExecutor.
+    Any edges exceeding the per-page budget or hitting a transient rate limit are returned in
+    deferred_edges for the next page so Reels never degrade into cover JPGs and Carousels
+    never lose slides.
     """
-    items: List[Dict[str, Any]] = []
-    hydration_throttled = False
-    hydrated_count = 0
-    max_hydrations_per_page = 16
-    hydration_started_at = time.monotonic()
+    max_hydrations_per_page = 12
     max_hydration_seconds = 14.0
+    hydration_started_at = time.monotonic()
 
-    for edge in edges:
+    to_process: List[Dict[str, Any]] = []
+    deferred_edges: List[Dict[str, Any]] = []
+    planned_hydrations = 0
+
+    for idx, edge in enumerate(edges):
         node = edge.get("node") if isinstance(edge, dict) else None
         if not isinstance(node, dict):
             continue
+        shortcode = str(node.get("code") or node.get("shortcode") or "")
+        if shortcode and node_needs_hydration(node):
+            if planned_hydrations >= max_hydrations_per_page:
+                deferred_edges.extend(edges[idx:])
+                break
+            planned_hydrations += 1
+        to_process.append(edge)
+
+    def process_edge(edge: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], bool, bool]:
+        """Returns (items, rate_limited, should_defer)."""
+        node = edge.get("node") if isinstance(edge, dict) else None
+        if not isinstance(node, dict):
+            return [], False, False
 
         shortcode = str(node.get("code") or node.get("shortcode") or "")
         media_id = str(node.get("pk")) if node.get("pk") else None
         product_type = str(node.get("product_type") or "").lower()
         is_reel_node = product_type == "clips"
-        within_budget = (time.monotonic() - hydration_started_at) < max_hydration_seconds
+        is_video_node = (
+            node.get("media_type") == 2
+            or "Video" in str(node.get("__typename") or "")
+            or bool(node.get("is_video"))
+            or is_reel_node
+        )
 
-        if (
-            shortcode
-            and node_needs_hydration(node)
-            and not hydration_throttled
-            and hydrated_count < max_hydrations_per_page
-            and within_budget
-        ):
-            if hydrated_count > 0:
-                time.sleep(random.uniform(0.05, 0.14))
-            hydrated_count += 1
+        if shortcode and node_needs_hydration(node):
+            if (time.monotonic() - hydration_started_at) >= max_hydration_seconds:
+                return [], False, True
+
             ct = "ig_reel" if is_reel_node else "ig_post"
+            worker_loader = build_loader(request_timeout=8.0)
             hydrated = extract_post(
-                loader,
+                worker_loader,
                 shortcode,
                 f"https://www.instagram.com/{'reel' if is_reel_node else 'p'}/{shortcode}/",
                 ct,
                 media_id=media_id,
+                fast_batch=True,
             )
             if hydrated.get("ok") and hydrated.get("items"):
                 if is_reel_node:
                     for hi in hydrated["items"]:
                         if hi.get("mediaType") == "video":
                             hi["igCategory"] = "reel"
-                items.extend(hydrated["items"])
-                continue
+                return hydrated["items"], False, False
             if hydrated.get("rateLimited"):
-                hydration_throttled = True
+                return [], True, True
 
-        # Direct serialization from timeline node (zero extra API calls!)
+            # Never degrade a Reel or Video into a 640x640 cover JPG when hydration failed
+            if is_video_node:
+                return [], False, False
+
         direct_items = serialize_structured_media_node(
             node,
             fallback_username=username,
             fallback_shortcode=shortcode or username,
             default_source_url=source_url,
         )
+        # Do not tag a fallback cover thumbnail JPG as a video reel
         if is_reel_node:
             for di in direct_items:
-                if not di.get("igCategory"):
+                if di.get("mediaType") == "video":
                     di["igCategory"] = "reel"
-        items.extend(direct_items)
+                elif di.get("igCategory") == "reel":
+                    di["igCategory"] = "photo"
+        return direct_items, False, False
 
-    return items, hydration_throttled
+    items: List[Dict[str, Any]] = []
+    hydration_throttled = False
+    ordered_results: List[Tuple[List[Dict[str, Any]], bool, bool]] = []
+
+    if len(to_process) <= 1:
+        ordered_results = [process_edge(e) for e in to_process]
+    else:
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [executor.submit(process_edge, e) for e in to_process]
+            for fut in futures:
+                try:
+                    ordered_results.append(fut.result())
+                except Exception:
+                    ordered_results.append(([], False, False))
+
+    deferred_from_batch: List[Dict[str, Any]] = []
+    for edge, (edge_items, rl, should_defer) in zip(to_process, ordered_results):
+        if rl:
+            hydration_throttled = True
+        if should_defer:
+            deferred_from_batch.append(edge)
+            continue
+        items.extend(edge_items)
+
+    return items, hydration_throttled, [*deferred_from_batch, *deferred_edges]
 
 
 def edge_matches_scope(edge: Dict[str, Any], scope: str) -> bool:
@@ -1972,34 +2103,42 @@ def extract_profile_polaris(
         total_posts = init.get("totalPosts")
         strategy_used = str(init.get("strategy") or strategy_used)
 
-    collected_edges: List[Dict[str, Any]] = []
+    # Hydrate up to 12 matching posts per page concurrently (~4-6s) and keep leftovers in cursor
+    batch_target = max(1, min(limit, 12))
+    scoped_edges: List[Dict[str, Any]] = []
     leftover_edges: List[Dict[str, Any]] = []
     partial = False
     rate_limited = False
 
-    if buffered_edges:
-        collected_edges.extend(buffered_edges[:limit])
-        if len(buffered_edges) > limit:
-            leftover_edges = buffered_edges[limit:]
+    def ingest_edges(edge_list: List[Dict[str, Any]]) -> None:
+        for idx, edge in enumerate(edge_list):
+            if len(scoped_edges) >= batch_target:
+                leftover_edges.extend(edge_list[idx:])
+                break
+            if edge_matches_scope(edge, scope):
+                scoped_edges.append(edge)
 
-    # Fetch additional Polaris GraphQL pages only if we haven't reached limit yet
+    if buffered_edges:
+        ingest_edges(buffered_edges)
+
+    # Walk additional Polaris GraphQL pages until we collect batch_target scope-matching edges
     gql_pages_fetched = 0
-    max_gql_pages_per_batch = 4
+    max_gql_pages_per_batch = 5
     while (
-        len(collected_edges) < limit
+        len(scoped_edges) < batch_target
         and has_next_page
         and end_cursor
         and page_id
         and gql_pages_fetched < max_gql_pages_per_batch
     ):
         if gql_pages_fetched > 0:
-            time.sleep(random.uniform(0.18, 0.4))
+            time.sleep(random.uniform(0.18, 0.35))
         gql_pages_fetched += 1
         try:
             variables = {
                 "id": page_id,
                 "after": end_cursor,
-                "first": min(12, limit - len(collected_edges)),
+                "first": 24,
                 "__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider": False,
             }
             resp = loader.context.doc_id_graphql_query(
@@ -2010,7 +2149,7 @@ def extract_profile_polaris(
             )
             if isinstance(resp, dict) and resp.get("errors"):
                 rate_limited = True
-                if collected_edges or profile_extras:
+                if scoped_edges or profile_extras:
                     partial = True
                     break
                 err_msg = str(resp["errors"][0].get("message") or "Rate limit exceeded")
@@ -2028,54 +2167,107 @@ def extract_profile_polaris(
                 has_next_page = False
                 end_cursor = None
                 break
-            need = limit - len(collected_edges)
-            collected_edges.extend(new_edges[:need])
-            if len(new_edges) > need:
-                leftover_edges.extend(new_edges[need:])
             page_info = conn.get("page_info") or {}
             has_next_page = bool(page_info.get("has_next_page"))
             end_cursor = page_info.get("end_cursor") or None
+            ingest_edges(new_edges)
         except (ig_exc.TooManyRequestsException, ig_exc.LoginRequiredException, ig_exc.ConnectionException) as exc:
             rate_limited = True
-            if collected_edges or profile_extras:
+            if scoped_edges or profile_extras:
                 partial = True
                 break
             return {"ok": False, "rateLimited": True, "error": str(exc)[:180]}
         except Exception as exc:
-            if collected_edges or profile_extras:
+            if scoped_edges or profile_extras:
                 partial = True
                 break
             return {"ok": False, "error": str(exc)[:180]}
 
-    if not collected_edges and not profile_extras:
+    if not scoped_edges and not profile_extras:
+        if not has_next_page or not end_cursor or not page_id:
+            scope_names = {
+                "photo": "photos",
+                "video": "videos",
+                "reel": "reels",
+                "dp": "profile picture",
+                "highlight": "highlights",
+                "story": "stories",
+            }
+            label = scope_names.get(scope, "public posts")
+            return {
+                "ok": False,
+                "notFound": True,
+                "error": f"No {label} found on @{username}.",
+            }
+        empty_page_token = encode_compressed_json(
+            {
+                "id": page_id,
+                "after": end_cursor,
+                "hasNext": True,
+                "total": total_posts,
+            }
+        )
+        if empty_page_token and not rate_limited:
+            return {
+                "ok": True,
+                "items": [],
+                "hasMore": True,
+                "nextCursor": f"ig_polaris:{empty_page_token}",
+                "totalAvailable": total_posts if (scope == "all" and isinstance(total_posts, int)) else None,
+                "postsFetched": 0,
+                "partial": False,
+                "strategyUsed": strategy_used,
+                "notice": f"Scanned latest pages on @{username} — continuing to search for matching {scope} posts.",
+            }
         return {
             "ok": False,
             "rateLimited": rate_limited,
-            "error": f"No public posts returned for @{username}.",
+            "hasMore": bool(empty_page_token),
+            "nextCursor": f"ig_polaris:{empty_page_token}" if empty_page_token else None,
+            "error": f"No matching posts found in the latest pages for @{username}.",
         }
 
-    # Pre-filter edges before hydration so we NEVER waste hydration calls on unwanted media types
-    scoped_edges = [e for e in collected_edges if edge_matches_scope(e, scope)]
-    timeline_items, _ = (
-        serialize_polaris_timeline_edges(loader, scoped_edges, username, source_url)
+    timeline_items, hydration_throttled, deferred_edges = (
+        serialize_polaris_timeline_edges(loader, scoped_edges, username, source_url, scope=scope)
         if scoped_edges
-        else ([], False)
+        else ([], False, [])
     )
+    if hydration_throttled:
+        partial = True
+
     items = [item for item in [*profile_extras, *timeline_items] if item_matches_scope(item, scope)]
     next_cursor: Optional[str] = None
-    compact_leftovers = [c for c in (compact_edge_for_cursor(e) for e in leftover_edges) if c is not None]
 
-    if page_id and (compact_leftovers or (has_next_page and end_cursor)):
+    # Prepend any deferred edges ahead of leftover_edges and deduplicate by shortcode/pk
+    merged_leftovers: List[Dict[str, Any]] = []
+    seen_leftover_keys = set()
+    for e in [*deferred_edges, *leftover_edges]:
+        comp = compact_edge_for_cursor(e)
+        if comp is None:
+            continue
+        n = comp.get("node") or {}
+        key = str(n.get("code") or n.get("pk") or "")
+        if key and key in seen_leftover_keys:
+            continue
+        if key:
+            seen_leftover_keys.add(key)
+        merged_leftovers.append(comp)
+
+    if page_id and (merged_leftovers or (has_next_page and end_cursor)):
         cursor_payload: Dict[str, Any] = {
             "id": page_id,
             "after": end_cursor,
             "hasNext": bool(has_next_page and end_cursor),
             "total": total_posts,
         }
-        if compact_leftovers:
-            cursor_payload["buf"] = compact_leftovers
+        if merged_leftovers:
+            cursor_payload["buf"] = merged_leftovers
         encoded_token = encode_compressed_json(cursor_payload)
-        if not encoded_token and compact_leftovers:
+        if not encoded_token and merged_leftovers:
+            # Trim only if extraordinarily huge instead of discarding all buffered edges
+            cursor_payload["buf"] = merged_leftovers[:40]
+            encoded_token = encode_compressed_json(cursor_payload)
+        if not encoded_token and merged_leftovers:
             cursor_payload.pop("buf", None)
             if has_next_page and end_cursor:
                 encoded_token = encode_compressed_json(cursor_payload)
@@ -2083,6 +2275,18 @@ def extract_profile_polaris(
             next_cursor = f"ig_polaris:{encoded_token}"
 
     if not items:
+        if next_cursor and not (rate_limited or hydration_throttled):
+            return {
+                "ok": True,
+                "items": [],
+                "hasMore": True,
+                "nextCursor": next_cursor,
+                "totalAvailable": total_posts if (scope == "all" and isinstance(total_posts, int)) else None,
+                "postsFetched": 0,
+                "partial": False,
+                "strategyUsed": strategy_used,
+                "notice": f"No matching {scope} items on this page — continuing scan on @{username}.",
+            }
         scope_names = {
             "photo": "photos",
             "video": "videos",
@@ -2094,8 +2298,13 @@ def extract_profile_polaris(
         label = scope_names.get(scope, "posts")
         return {
             "ok": False,
-            "notFound": True,
-            "error": f"No {label} found in this batch for @{username}.",
+            "notFound": not bool(next_cursor),
+            "rateLimited": rate_limited or hydration_throttled,
+            "error": (
+                f"Instagram temporarily throttled post hydration for @{username}."
+                if (rate_limited or hydration_throttled)
+                else f"No {label} found on @{username}."
+            ),
             "hasMore": bool(next_cursor),
             "nextCursor": next_cursor,
         }
@@ -2106,7 +2315,7 @@ def extract_profile_polaris(
         "hasMore": bool(next_cursor),
         "nextCursor": next_cursor,
         "totalAvailable": total_posts if (scope == "all" and isinstance(total_posts, int)) else None,
-        "postsFetched": len(scoped_edges),
+        "postsFetched": len(scoped_edges) - len(deferred_edges),
         "partial": partial,
         "strategyUsed": strategy_used,
     }
@@ -2665,7 +2874,7 @@ def extract_profile(
     try:
         loader_l1 = build_loader(USER_AGENTS[0])
         res_l1 = extract_profile_polaris(loader_l1, username, source_url, limit, None, scope=effective_scope)
-        if res_l1.get("ok") and res_l1.get("items"):
+        if res_l1.get("ok") and (res_l1.get("items") or res_l1.get("nextCursor")):
             return res_l1
         if res_l1.get("private") or res_l1.get("notFound"):
             return res_l1
